@@ -203,7 +203,10 @@ def _name_spans(
         s, e = pos[k], pos[k + len(want) - 1] + 1
         before, after = text[:s], text[e:]
         lb, ra = before.rstrip(" \t"), after.lstrip(" \t")
-        left = lb.split()[-1] if row and lb.split() else ""
+        # On the left only a serial number (first token of its line) is a
+        # column edge: "Phase Motor" of "1 3 Phase Motor" is cut short.
+        line_toks = lb.split("\n")[-1].split()
+        left = line_toks[0] if row and len(line_toks) == 1 else ""
         right = ra.split()[0] if row and ra.split() else ""
         if _edge(before[len(lb) :], lb[-1:], left) and _edge(
             after[: len(after) - len(ra)], ra[:1], right

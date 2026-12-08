@@ -411,6 +411,18 @@ def test_description_cut_before_a_number_fails(short, printed_as):
     assert codes(full, text) == []
 
 
+@pytest.mark.parametrize(
+    "short,printed_as",
+    [("Phase Motor", "3 Phase Motor"), ("mm Pipe", "25 mm Pipe")],
+)
+def test_description_cut_after_a_number_fails(short, printed_as):
+    text = TEXT.replace("1 Widget assembly 8471", f"1 {printed_as} 8471")
+    got = valid_invoice(line_items=lines_with(0, description=short))
+    assert "line_row_mismatch" in codes(got, text)
+    full = valid_invoice(line_items=lines_with(0, description=printed_as))
+    assert codes(full, text) == []
+
+
 def test_wrapped_description_passes():
     lines = lines_with(0, description="Widget assembly with mounting kit")
     got = valid_invoice(line_items=lines)
