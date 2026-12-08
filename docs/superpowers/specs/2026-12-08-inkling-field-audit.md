@@ -92,7 +92,7 @@ names exactly. Each rule is one `GateFailure` code. Fields are
 ## `UNCHECKABLE_STEPS`
 
 ```python
-UNCHECKABLE_STEPS = {"1.2", "2.2:other_customer", "2.2:vendor_mismatch", "3.2:unknown_vendor"}
+UNCHECKABLE_STEPS = {"1.2", "2.2:other_customer", "2.2:vendor_mismatch", "3.2:unknown_vendor", "1.4:other_vendor"}
 ```
 
 Form: a bare step id (`"1.2"`) matches every outcome of that step; `"step:outcome"`
@@ -101,13 +101,16 @@ key equals the outcome. Task 4 matches with `entry["step"]` and
 `entry.get("outcome")`, for example `entry["step"] in S or f'{entry["step"]}:{entry.get("outcome")}' in S`.
 
 - `2.2`: `po_matching.to_validation` sets `"outcome": result.outcome`, so the values are `other_customer` and `vendor_mismatch`.
+- `1.4`: when a WA master is loaded, the entry carries `"outcome": match.outcome`, and `wa_matching.OTHER_VENDOR == "other_vendor"`, so `entry["step"] == "1.4"` and `entry.get("outcome") == "other_vendor"` match. The legacy no-master branch has no `outcome` key and is unaffected.
 - `3.2`: the entry built in `Phase3ValidatorAgent` carries `"outcome": match.outcome`, the `VendorMatch.outcome` from `vendor_master.py` (`unknown_vendor`, `tax_id_mismatch`, `no_tax_id`, `matched`, `not_configured`). Note that a checksum failure alone has outcome `matched` or `not_configured`, so `3.2:unknown_vendor` does not catch it; checksum failures stay with the gate's `gstin_checksum` stop.
 
 Why each:
 
 - `1.2`: rests on which printed party is the buyer (`customer_name`, and the `customer_tax_id` compared with the tenant's ids). Both can pass every check while being the ship-to, not the bill-to.
 - `2.2:other_customer`: the same `customer_name` role.
-- `2.2:vendor_mismatch`, `3.2:unknown_vendor` (by ruling): Inkling may copy a trade or logo name instead of the legal name, and R3 and R14 cannot tell the two apart (both are printed, and a logo name sits next to the GSTIN). The R14 proxy is not relied on for these outcomes. The same risk applies to `1.4:other_vendor` (`vendor_name` against the work authorization's vendor) and to the `vendor_name` fallback of 3.1; they are not in the set by ruling, so the controller should confirm.
+- `2.2:vendor_mismatch`, `3.2:unknown_vendor`, `1.4:other_vendor` (by ruling): Inkling may copy a trade or logo name instead of the legal name, and R3 and R14 cannot tell the two apart (both are printed, and a logo name sits next to the GSTIN). The R14 proxy is not relied on for these outcomes.
+
+Accepted residual risk (by ruling): the `vendor_name` fallback in 3.1. A duplicate also needs the invoice number to match, and R13 is token-exact, so a misread name mostly causes a missed duplicate on an invoice with no GSTIN. The Task 9 benchmark will watch for this.
 
 ## Consequence on Inkling
 
@@ -118,7 +121,7 @@ R1 and R7 repeat the step's own reject test, so when the gate passes, the step c
 | 1.1 | always (classifier) | never |
 | 1.2 | never | any reject |
 | 1.3 | only the Bill of Supply branch (classifier `document_type`, `require_tax_breakup`) | a missing tax id, date or vendor (R1) |
-| 1.4 | the reference is printed and labelled and not in the WA master, or the authorization is not active (`not_found`, `expired`); `other_vendor` too, with the trade-name risk above | an omitted reference (R2) |
+| 1.4 | the reference is printed and labelled and not in the WA master, or the authorization is not active (`not_found`, `expired`) | an omitted reference (R2); `other_vendor` |
 | 1.5 | always (classifier) | never |
 | 2.1 | never | not itemized (R7 fails first) |
 | 2.2 | `no_po_on_invoice` (PO genuinely absent), `po_not_found`, `outside_validity`, `currency_mismatch`, `po_closed`, `quantity_exceeded`, `price_mismatch`, `over_billed`, `exceeds_remaining` | `other_customer`, `vendor_mismatch` |
@@ -132,5 +135,5 @@ R1 and R7 repeat the step's own reject test, so when the gate passes, the step c
 ## Counts
 
 Rejecting steps: 13 (1.1 to 1.5, 2.1, 2.2, 3.1 to 3.3, 4.2 to 4.4).
-Not extraction-driven 2 (1.1, 1.5); cannot check 1 whole step (1.2) plus 3 outcomes (2.2:other_customer, 2.2:vendor_mismatch, 3.2:unknown_vendor); add check 10
+Not extraction-driven 2 (1.1, 1.5); cannot check 1 whole step (1.2) plus 4 outcomes (2.2:other_customer, 2.2:vendor_mismatch, 3.2:unknown_vendor, 1.4:other_vendor); add check 10
 (1.3, 1.4, 2.1, 2.2, 3.1, 3.2, 3.3, 4.2, 4.3, 4.4); covered outright 0.
