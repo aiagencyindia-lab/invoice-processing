@@ -496,6 +496,50 @@ def test_continuation_after_the_numbers(tail):
     assert "line_row_mismatch" in codes(valid_invoice(line_items=cut), text)
 
 
+# A dropped spec line that ends in a number does not bound the row: only a
+# money figure (two decimals) or the next serial does.
+@pytest.mark.parametrize(
+    "row,cut,full",
+    [
+        (
+            f"{ROW1} {ROW1_NUMBERS[5:]}\ndia 25.5",
+            "Widget assembly",
+            "Widget assembly dia 25.5",
+        ),
+        (
+            f"{ROW1} {ROW1_NUMBERS[5:]}\nCable 4 core 2.5",
+            "Widget assembly",
+            "Widget assembly Cable 4 core 2.5",
+        ),
+        (
+            f"{ROW1} {ROW1_NUMBERS[5:]}\nSize 300 x 200 x 150",
+            "Widget assembly",
+            "Widget assembly Size 300 x 200 x 150",
+        ),
+        (
+            f"1 Copper cable 2.5\nsq mm {ROW1_NUMBERS}",
+            "sq mm",
+            "Copper cable 2.5 sq mm",
+        ),
+    ],
+)
+def test_dropped_spec_line_does_not_bound_the_row(row, cut, full):
+    text = TEXT.replace(f"{ROW1} {ROW1_NUMBERS[5:]}", row)
+    assert text != TEXT
+    got = valid_invoice(line_items=lines_with(0, description=cut))
+    assert "line_row_mismatch" in codes(got, text)
+    got = valid_invoice(line_items=lines_with(0, description=full))
+    assert codes(got, text) == []
+
+
+# The next row's serial closes a row even when that row wraps above its
+# numbers.
+def test_next_serial_closes_the_row():
+    text = TEXT.replace("2 Gadget service 998314", "2 Gadget\nservice 998314")
+    assert text != TEXT
+    assert codes(valid_invoice(), text) == []
+
+
 def test_bolt_quantity_inside_description():
     text = TEXT.replace(ROW1, "1 Bolt 10 x 40 8471")
     for desc, ok in (("Bolt 10 x 40", True), ("Bolt", False)):

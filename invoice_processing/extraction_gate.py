@@ -219,28 +219,12 @@ def _number_re(value, digits: bool = False) -> str | None:
     return rf"(?<![A-Za-z0-9.])(?:{alts})(?![A-Za-z0-9]|\.\d)"
 
 
-_NUMBER_TOKEN = re.compile(r"[\d.]*\d[\d.]*%?")
-_DECIMAL_TOKEN = re.compile(r"\d*\.\d+%?")
+# A `flat` text line that ends in a money figure: a row's amount, a total.
+_MONEY_END = re.compile(r"(?:^|\s)\d+\.\d{2}\s*$")
 _HEADER_WORD = re.compile(
     r"\b(?:DESCRIPTION|PARTICULARS|HSN|SAC|QTY|QUANTITY|RATE|PRICE|AMOUNT"
     r"|VALUE|TOTAL)\b"
 )
-
-
-def _closes(line: str | None) -> bool:
-    """Can this `flat` text line next to a row not be more of the row's
-    description? True for no line at all, and for a line that ends in a
-    figure: a decimal number, or the last of 3+ numbers (another row, a
-    total). "Grade 53" and a lone serial number do not close a row."""
-    if line is None:
-        return True
-    toks = line.split()
-    nums = [t for t in toks if _NUMBER_TOKEN.fullmatch(t)]
-    return (
-        bool(nums)
-        and toks[-1] == nums[-1]
-        and bool(_DECIMAL_TOKEN.fullmatch(toks[-1]) or len(nums) >= 3)
-    )
 
 
 def _is_header(line: str | None) -> bool:
@@ -261,10 +245,12 @@ def _row_matches(ln: dict, rows: list[str], index: int) -> bool:
     cell is that line up to its first numeric column, plus up to 2 whole
     wrapped text lines before or after it. A leading serial number is skipped
     only when it equals `index` (1-based); otherwise it is part of the cell.
-    The row must be whole: the line after it must close it, and (without a
-    serial) the line before must be a header or close the previous row, so a
-    dropped wrapped line fails. Equality, not containment: a cut-short
-    description never passes.
+    The row must be whole, so a dropped wrapped line fails. The line after
+    it must end in a money figure (two decimals: another row, a total) or
+    start with the next serial. Without its serial, the line before must be a
+    header, or end in a money figure and not start with this line's serial.
+    A spec line such as "dia 25.5" or "Size 300 x 200 x 150" bounds nothing.
+    Equality, not containment: a cut-short description never passes.
     """
     want = _fold(str(ln.get("description") or ""))[0]
     amount = _number_re(ln.get("amount_ex_tax"))
@@ -282,6 +268,7 @@ def _row_matches(ln: dict, rows: list[str], index: int) -> bool:
                 return False
             cols.append(re.compile(pat))
     serial = re.compile(rf"\s*{index}[.)]?(?:\s+|$)")
+    next_serial = re.compile(rf"\s*{index + 1}[.)]?(?:\s+|$)")
     for at, line in enumerate(rows):
         # Columns are matched right to left from the amount, so a number
         # inside the description ("Pipe 8471 grade", "Bolt 10 x 40") is not
@@ -307,7 +294,10 @@ def _row_matches(ln: dict, rows: list[str], index: int) -> bool:
                 lo, hi = at - before, at + after
                 if lo < 0 or hi >= len(rows):
                     continue
-                if not _closes(rows[hi + 1] if hi + 1 < len(rows) else None):
+                nxt = rows[hi + 1] if hi + 1 < len(rows) else None
+                if nxt is not None and not (
+                    _MONEY_END.search(nxt) or next_serial.match(nxt)
+                ):
                     continue
                 parts = [*rows[lo:at], head, *rows[at + 1 : hi + 1]]
                 cell = "\n".join(parts)
@@ -315,9 +305,12 @@ def _row_matches(ln: dict, rows: list[str], index: int) -> bool:
                 if sm and _fold(cell[sm.end() :])[0] == want:
                     return True
                 prev = rows[lo - 1] if lo else None
-                if (_closes(prev) or _is_header(prev)) and _fold(cell)[
-                    0
-                ] == want:
+                bounded = (
+                    prev is None
+                    or _is_header(prev)
+                    or bool(_MONEY_END.search(prev) and not serial.match(prev))
+                )
+                if bounded and _fold(cell)[0] == want:
                     return True
     return False
 
