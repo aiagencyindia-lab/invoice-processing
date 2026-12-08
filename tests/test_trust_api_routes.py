@@ -316,7 +316,8 @@ def _mandated(agents, tid, slug, key_id):
         agent["id"],
         scope=SCOPE,
         valid_from=NOW - timedelta(days=21),
-        valid_to=NOW + timedelta(days=40),
+        valid_to=NOW
+        + timedelta(days=3650),  # outlives the real clock: approvals use it
     )
     mandates.approve(ctx("controller"), agents, m["id"])
     return agent["id"]
