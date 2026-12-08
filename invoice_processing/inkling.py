@@ -160,12 +160,23 @@ def _parse(content: str) -> dict:
     return got
 
 
+def _stringify(d: dict, model) -> None:
+    """Models emit 123 for an invoice number or 8471 for an HSN; pydantic will
+    not coerce a number into a str field, so do it for the str fields only."""
+    for k, f in model.model_fields.items():
+        if "str" in str(f.annotation) and type(d.get(k)) in (int, float):
+            d[k] = str(d[k])
+
+
 def extract(pdf: Path, text: str, note: str = "") -> tuple[dict, dict]:
     """Read one invoice. `note` is the gate's neutral retry wording, if any."""
     # Function-level: general_invoice_agent will import this module.
 
     from invoice_processing.shared_libraries.acting.general_invoice_agent import (  # noqa: PLC0415
         InvoiceExtraction,
+        InvoiceLineItem,
+        OtherCharge,
+        TaxBreakdownLine,
     )
 
     token = os.environ.get("HF_TOKEN")
@@ -201,7 +212,28 @@ def extract(pdf: Path, text: str, note: str = "") -> tuple[dict, dict]:
         raise InklingReplyError("router reply has no message content") from None
     got = _parse(reply)
     try:
-        inv = InvoiceExtraction.model_validate(got).model_dump()
+        _stringify(got, InvoiceExtraction)
+        for key, model in (
+            ("line_items", InvoiceLineItem),
+            ("other_charges", OtherCharge),
+            ("tax_breakdown", TaxBreakdownLine),
+        ):
+            for row in got.get(key) if isinstance(got.get(key), list) else []:
+                if isinstance(row, dict):
+                    _stringify(row, model)
+        if any(
+            isinstance(r, dict) and r.get("description") is None
+            for r in got.get("line_items") or []
+        ):
+            for r in got["line_items"]:
+                if r.get("description") is None:
+                    r["description"] = ""
+        m = InvoiceExtraction.model_validate(got)
+        # A key the reply left out is unknown, not the schema's default
+        # (AUD, "UNKNOWN", 0.0): the gate skips zero amounts.
+        inv = m.model_dump(exclude_unset=True)
+        for k in InvoiceExtraction.model_fields:
+            inv.setdefault(k, None)
     except ValidationError as e:
         raise InklingReplyError(
             f"reply fails the invoice schema: {e}"

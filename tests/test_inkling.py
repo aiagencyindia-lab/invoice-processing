@@ -177,3 +177,35 @@ def test_page_images_renders_one_jpeg_per_page(tmp_path, monkeypatch):
     doc.save(str(p))
     out = inkling.page_images(p, scale=1)
     assert len(out) == 2 and out[0].startswith("data:image/jpeg;base64,")
+
+
+def test_numbers_in_string_fields_are_coerced():
+    reply = json.dumps(
+        {
+            "invoice_number": 123,
+            "bank_account_number": 123456789012,
+            "line_items": [
+                {"description": "d", "hsn_sac": 8471},
+                {"description": None, "amount_ex_tax": 1},
+            ],
+        }
+    )
+    with mocked_router(content=reply):
+        inv, _ = extract(PDF, "text")
+    assert inv["invoice_number"] == "123"
+    assert inv["bank_account_number"] == "123456789012"
+    assert inv["line_items"][0]["hsn_sac"] == "8471"
+    assert inv["line_items"][1]["description"] == ""
+
+
+def test_omitted_keys_come_back_none_not_schema_defaults():
+    with mocked_router(content='{"invoice_number": "A1", "line_items": []}'):
+        inv, _ = extract(PDF, "text")
+    for k in (
+        "currency",
+        "invoice_total_inc_tax",
+        "vendor_name",
+        "invoice_date",
+    ):
+        assert inv[k] is None
+    assert inv["invoice_number"] == "A1"
