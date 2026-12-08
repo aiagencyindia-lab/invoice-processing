@@ -211,7 +211,32 @@ BROKEN = [
     (
         "description",
         {"line_items": lines_with(0, description="Widgets")},
-        "line_not_printed",
+        "line_row_mismatch",
+    ),
+    # Ruling 12: each line is one printed row, columns in order.
+    (
+        "qty_price_swapped",
+        {"line_items": lines_with(1, quantity=1000.2, unit_price=2.5)},
+        "line_row_mismatch",
+    ),
+    (
+        "hsn_swapped",
+        {
+            "line_items": [
+                ln | {"hsn_sac": h}
+                for ln, h in zip(
+                    valid_invoice()["line_items"],
+                    ["998314", "8471"],
+                    strict=True,
+                )
+            ]
+        },
+        "line_row_mismatch",
+    ),
+    (
+        "description_truncated",
+        {"line_items": lines_with(0, description="Widget")},
+        "line_row_mismatch",
     ),
     ("unit", {"line_items": lines_with(0, unit="lot")}, "line_not_printed"),
     (
@@ -364,6 +389,18 @@ def test_is_uncheckable():
     assert is_uncheckable({"step": "2.2", "outcome": "other_customer"})
     assert not is_uncheckable({"step": "2.2", "outcome": "po_not_found"})
     assert not is_uncheckable({"step": "1.4"})
+    assert is_uncheckable({"step": "1.4", "outcome": "other_vendor"})
+    assert is_uncheckable({"step": "3.2", "outcome": "unknown_vendor"})
+    assert not is_uncheckable({"step": "3.2", "outcome": "matched"})
+
+
+def test_wrapped_description_passes():
+    lines = lines_with(0, description="Widget assembly with mounting kit")
+    got = valid_invoice(line_items=lines)
+    text = TEXT.replace(
+        "1 Widget assembly 8471", "1 Widget assembly with\nmounting kit 8471"
+    )
+    assert codes(got, text) == []
 
 
 def test_retry_note_is_neutral():

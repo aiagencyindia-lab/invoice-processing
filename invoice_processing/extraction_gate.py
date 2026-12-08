@@ -174,16 +174,27 @@ def _fold(text: str) -> tuple[str, list[int]]:
     return "".join(text[i].lower() for i in pos), pos
 
 
-def _edge(gap: str, neighbour: str) -> bool:
+_NUMBER_TOKEN = re.compile(r"[\d.,]*\d[\d.,]*")
+
+
+def _edge(gap: str, neighbour: str, token: str = "") -> bool:
     """A name may end here: text edge, line edge, punctuation, or a column
     gap (tab or 2+ spaces). One space before another word is not an edge, so
-    a brand name that is the start of the legal name does not count."""
+    a brand name that is the start of the legal name does not count. In a
+    table row (`token` given) a plain number next to the name is a column, so
+    one space before it is an edge."""
     return (
-        not neighbour or not neighbour.isalnum() or "\t" in gap or len(gap) >= 2
+        not neighbour
+        or not neighbour.isalnum()
+        or "\t" in gap
+        or len(gap) >= 2
+        or bool(token and _NUMBER_TOKEN.fullmatch(token))
     )
 
 
-def _name_spans(value, text: str, folded) -> list[tuple[int, int]]:
+def _name_spans(
+    value, text: str, folded, row: bool = False
+) -> list[tuple[int, int]]:
     """Raw-text spans where `value` is printed whole, as a name."""
     ftxt, pos = folded
     want, _ = _fold(str(value))
@@ -192,12 +203,70 @@ def _name_spans(value, text: str, folded) -> list[tuple[int, int]]:
         s, e = pos[k], pos[k + len(want) - 1] + 1
         before, after = text[:s], text[e:]
         lb, ra = before.rstrip(" \t"), after.lstrip(" \t")
-        if _edge(before[len(lb) :], lb[-1:]) and _edge(
-            after[: len(after) - len(ra)], ra[:1]
+        left = lb.split()[-1] if row and lb.split() else ""
+        right = ra.split()[0] if row and ra.split() else ""
+        if _edge(before[len(lb) :], lb[-1:], left) and _edge(
+            after[: len(after) - len(ra)], ra[:1], right
         ):
             spans.append((s, e))
         k = ftxt.find(want, k + 1)
     return spans
+
+
+def _number_re(value, digits: bool = False) -> str | None:
+    """A bounded numeric token for `value`, in `printed`'s forms (on `flat`
+    text) plus up to 4 decimals with no trailing zeros. `digits`: an exact
+    digit string (HSN/SAC)."""
+    if digits:
+        v = str(value).strip()
+        forms = {v} if v.isdigit() else set()
+    else:
+        a = _num(value)
+        if a is None or abs(round(a, 4) - a) > 1e-9:
+            return None
+        forms = {f"{a:.2f}", f"{a:.1f}", f"{a:.4f}".rstrip("0").rstrip(".")}
+        forms |= {str(int(a))} if a == int(a) else set()
+    if not forms:
+        return None
+    alts = "|".join(re.escape(f) for f in forms)
+    return rf"(?<![A-Za-z0-9.])(?:{alts})(?![A-Za-z0-9]|\.\d)"
+
+
+def _row_matches(ln: dict, text: str) -> bool:
+    """Is this line printed as one row (or a row wrapped over up to 3 text
+    lines): its whole description, then hsn_sac, quantity and unit_price in
+    that column order, then its amount_ex_tax? Each number must sit in the
+    row, so swapped columns or another line's HSN do not pass."""
+    desc, amount = ln.get("description"), _number_re(ln.get("amount_ex_tax"))
+    if not desc or amount is None:
+        return False
+    cols = []
+    for key, digits in (
+        ("hsn_sac", True),
+        ("quantity", False),
+        ("unit_price", False),
+    ):
+        if ln.get(key) is not None:
+            pat = _number_re(ln[key], digits)
+            if pat is None:
+                return False
+            cols.append(pat)
+    rows = text.splitlines()
+    for start in range(len(rows)):
+        for width in (1, 2, 3):
+            window = "\n".join(rows[start : start + width])
+            for _, e in _name_spans(desc, window, _fold(window), row=True):
+                seg = flat(window[e:])
+                for m in re.finditer(amount, seg):
+                    pos, mid = 0, seg[: m.start()]
+                    for pat in cols:
+                        hit = re.compile(pat).search(mid, pos)
+                        if not hit:
+                            break
+                        pos = hit.end()
+                    else:
+                        return True
+    return False
 
 
 def _dates_in(text: str) -> set[str]:
@@ -247,7 +316,12 @@ def _token_run(value, ft: str) -> bool:
 
 def _after_label(value, labels: tuple[str, ...], text: str) -> bool:
     chars = [re.escape(c) for c in re.sub(r"\s", "", str(value))]
-    pattern = _labels(labels) + r"[\s\S]{0,40}?" + r"\s*".join(chars)
+    pattern = (
+        _labels(labels)
+        + r"[\s\S]{0,40}?(?<![A-Za-z0-9])"
+        + r"\s*".join(chars)
+        + r"(?![A-Za-z0-9])"
+    )
     return bool(re.search(pattern, text, re.I))
 
 
@@ -450,9 +524,6 @@ def _audit_rules(
             and re.search(rf"(?<!\d){re.escape(str(hsn).strip())}(?!\d)", ft)
         ):
             bad.append("hsn_sac")
-        desc = ln.get("description")
-        if desc is not None and _fold(str(desc))[0] not in folded[0]:
-            bad.append("description")
         unit = ln.get("unit")
         if unit is not None:
             u = str(unit).strip().lower().rstrip(".")
@@ -474,6 +545,14 @@ def _audit_rules(
             fail(
                 "line_not_printed",
                 f"line {i} {f} {ln.get(f)!r}: copy it exactly as printed",
+            )
+
+    # Ruling 12: each line is one printed row, columns in order.
+    for i, ln in enumerate(lines, 1):
+        if not _row_matches(ln, text):
+            fail(
+                "line_row_mismatch",
+                f"line {i} description, hsn_sac, quantity, unit_price and amount_ex_tax: copy each from the same printed row",
             )
 
     # R6: each line is quantity x price - discount, as 4.2 computes it.
