@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import date
 
-from invoice_processing import tax_ids
+from invoice_processing import confidence, tax_ids
 
 IDENT_KEYS = (
     "invoice_number",
@@ -30,6 +31,54 @@ AMOUNT_KEYS = (
     "sgst_amount",
     "igst_amount",
 )
+# Steps (or "step:outcome") whose reject rests on something the gate cannot
+# check: which printed party is the buyer, or a trade name vs the legal one.
+# See docs/superpowers/specs/2026-12-08-inkling-field-audit.md.
+UNCHECKABLE_STEPS: frozenset[str] = frozenset(
+    {
+        "1.2",
+        "2.2:other_customer",
+        "2.2:vendor_mismatch",
+        "3.2:unknown_vendor",
+        "1.4:other_vendor",
+    }
+)
+# Regex fragments, shared by "omitted but printed" and "identifier token".
+PO_LABELS = (r"P\.\s?O\.?", r"PO", r"Purchase\s+Order", r"Order\s+No")
+WA_LABELS = (r"Work\s+Authori[sz]ation", r"WA", r"Work\s+Order", r"WO")
+GSTIN_SHAPE = r"\b\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9]Z[A-Z0-9]\b"
+TAX_SLABS = (0, 0.0025, 0.03, 0.05, 0.12, 0.18, 0.28, 0.40)
+LINE_TOLERANCE = (
+    1.00  # 4.2's `line_sum_tolerance` default; the gate has no config
+)
+# Copied from general_invoice_agent (importing it would be circular once the
+# agent imports this module).
+_LUMP_SUM_UNITS = {"lot", "lots", "ls", "l/s", "lump sum", "lumpsum", "job"}
+_UNIT_ALIASES = [
+    {"hr", "hrs", "hour", "hours"},
+    {"no", "nos", "number", "numbers"},
+    {"lot", "lots"},
+    {"pc", "pcs", "piece", "pieces"},
+    {"day", "days"},
+    {"month", "months"},
+    {"kg", "kgs"},
+]
+_CURRENCY_SIGNS = {"USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥"}
+_MONTHS = (
+    "JAN",
+    "FEB",
+    "MAR",
+    "APR",
+    "MAY",
+    "JUN",
+    "JUL",
+    "AUG",
+    "SEP",
+    "OCT",
+    "NOV",
+    "DEC",
+)
+_MON = r"(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\.?"
 STOP_CODES = {
     "not_tax_invoice",
     "more_than_one_invoice",
@@ -81,6 +130,152 @@ def printed(value, flat_text: str, amount: bool) -> bool:
     return any(
         re.search(rf"(?<![\d.]){re.escape(f)}(?!\d)", flat_text) for f in forms
     )
+
+
+def is_uncheckable(entry: dict) -> bool:
+    """Does this validation entry's reject rest on something the gate cannot
+    check? Then a gate pass does not make the reject trustworthy."""
+    step = entry["step"]
+    return (
+        step in UNCHECKABLE_STEPS
+        or f"{step}:{entry.get('outcome')}" in UNCHECKABLE_STEPS
+    )
+
+
+def _labels(labels: tuple[str, ...]) -> str:
+    return rf"(?<![A-Za-z0-9])(?:{'|'.join(labels)})(?![A-Za-z0-9])"
+
+
+def _num_printed(value, ft: str) -> bool:
+    """A quantity or rate: as an amount, or with up to 4 decimals and no
+    trailing zeros."""
+    a = _num(value)
+    if a is None or abs(round(a, 4) - a) > 1e-9:
+        return False
+    f = f"{a:.4f}".rstrip("0").rstrip(".")
+    return printed(a, ft, True) or bool(
+        re.search(rf"(?<![\d.]){re.escape(f)}(?!\d)", ft)
+    )
+
+
+def _pct_printed(value, ft: str) -> bool:
+    a = _num(value)
+    if a is None:
+        return False
+    p = round(a * 100, 6)
+    forms = {f"{p:.4f}".rstrip("0").rstrip("."), f"{p:.2f}", f"{p:.1f}"}
+    return any(re.search(rf"(?<![\d.]){re.escape(f)}\s*%", ft) for f in forms)
+
+
+def _fold(text: str) -> tuple[str, list[int]]:
+    """Letters and digits only, lower-cased (as `_fold_name`), with each
+    folded character's position in the raw text."""
+    pos = [i for i, c in enumerate(text) if c.isalnum()]
+    return "".join(text[i].lower() for i in pos), pos
+
+
+def _edge(gap: str, neighbour: str) -> bool:
+    """A name may end here: text edge, line edge, punctuation, or a column
+    gap (tab or 2+ spaces). One space before another word is not an edge, so
+    a brand name that is the start of the legal name does not count."""
+    return (
+        not neighbour or not neighbour.isalnum() or "\t" in gap or len(gap) >= 2
+    )
+
+
+def _name_spans(value, text: str, folded) -> list[tuple[int, int]]:
+    """Raw-text spans where `value` is printed whole, as a name."""
+    ftxt, pos = folded
+    want, _ = _fold(str(value))
+    spans, k = [], ftxt.find(want) if want else -1
+    while k >= 0:
+        s, e = pos[k], pos[k + len(want) - 1] + 1
+        before, after = text[:s], text[e:]
+        lb, ra = before.rstrip(" \t"), after.lstrip(" \t")
+        if _edge(before[len(lb) :], lb[-1:]) and _edge(
+            after[: len(after) - len(ra)], ra[:1]
+        ):
+            spans.append((s, e))
+        k = ftxt.find(want, k + 1)
+    return spans
+
+
+def _dates_in(text: str) -> set[str]:
+    """Every date printed in the text, in ISO form. Numeric dates are read
+    day first (Indian invoices); 2-digit years are 20yy."""
+    t, found = text.upper(), set()
+
+    def add(y, m, d):
+        y = int(y) + (2000 if len(y) == 2 else 0)
+        m = _MONTHS.index(m) + 1 if m in _MONTHS else int(m)
+        try:
+            found.add(date(y, m, int(d)).isoformat())
+        except ValueError:
+            pass
+
+    yr = r"(\d{4}|\d{2})(?!\d)"
+    for y, m, d in re.findall(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)", t):
+        add(y, m, d)
+    for d, _, m, y in re.findall(
+        rf"(?<!\d)(\d{{1,2}})([/-])(\d{{1,2}})\2{yr}", t
+    ):
+        add(y, m, d)
+    for d, m, y in re.findall(rf"(?<!\d)(\d{{1,2}})[\s-]*{_MON}[\s,-]*{yr}", t):
+        add(y, m, d)
+    for m, d, y in re.findall(
+        rf"(?<![A-Z]){_MON}\s+(\d{{1,2}})(?!\d),?\s+{yr}", t
+    ):
+        add(y, m, d)
+    return found
+
+
+def _token_run(value, ft: str) -> bool:
+    """Is `value` a whole token, or a run of consecutive tokens, of the text?
+    Only `:#,.` are stripped from token ends, so "0042" is not in "INV-0042"."""
+    want = re.sub(r"\s", "", str(value)).upper()
+    toks = [t.strip(":#,.") for t in ft.split()]
+    for i in range(len(toks)):
+        acc = ""
+        for t in toks[i:]:
+            acc += t
+            if acc == want:
+                return True
+            if len(acc) >= len(want):
+                break
+    return False
+
+
+def _after_label(value, labels: tuple[str, ...], text: str) -> bool:
+    chars = [re.escape(c) for c in re.sub(r"\s", "", str(value))]
+    pattern = _labels(labels) + r"[\s\S]{0,40}?" + r"\s*".join(chars)
+    return bool(re.search(pattern, text, re.I))
+
+
+def _expected_tax(got: dict, lines: list, charges: list) -> float | None:
+    """`general_invoice_agent._expected_tax` for lines that state a rate (no
+    tenant table): each line on its share of the taxable amount, charges at
+    their own rate or the highest line rate."""
+    rates = [_num(ln.get("tax_rate")) for ln in lines]
+    if all(r is None for r in rates):
+        return None
+    subtotal, taxable = got.get("subtotal"), got.get("invoice_total_ex_tax")
+    if subtotal is not None:
+        taxable = subtotal - (got.get("discount") or 0)
+    share = (
+        taxable / subtotal
+        if subtotal and taxable is not None and subtotal > 0
+        else 1.0
+    )
+    total = sum(
+        _amt(ln, "amount_ex_tax") * share * r
+        for ln, r in zip(lines, rates, strict=True)
+        if r is not None
+    )
+    top = max(r for r in rates if r is not None)
+    for c in charges:
+        rate = _num(c.get("tax_rate"))
+        total += _amt(c, "amount") * (top if rate is None else rate)
+    return total
 
 
 def check(got: dict, text: str, read_by: str) -> list[GateFailure]:
@@ -181,7 +376,297 @@ def check(got: dict, text: str, read_by: str) -> list[GateFailure]:
                 False,
             )
         )
+    _audit_rules(got, text, ft, lines, out)
     return out
+
+
+def _audit_rules(
+    got: dict, text: str, ft: str, lines: list, out: list[GateFailure]
+) -> None:
+    """A check for every field a rejecting step reads (R1..R15 of
+    docs/superpowers/specs/2026-12-08-inkling-field-audit.md). All suspect."""
+
+    def fail(code: str, message: str) -> None:
+        out.append(GateFailure(code, message, False))
+
+    upper = text.upper()
+    folded = _fold(text)
+    po_re, wa_re = _labels(PO_LABELS), _labels(WA_LABELS)
+
+    # R1: 1.3 rejects on these being absent.
+    for k in ("vendor_tax_id", "invoice_date", "vendor_name"):
+        v = got.get(k)
+        if v is None or not str(v).strip() or str(v).strip() == "UNKNOWN":
+            fail("required_missing", f"{k} is empty: copy it as printed")
+
+    # R2: a null the invoice contradicts.
+    value_after = r"[^\n]{0,40}?(?<![A-Z0-9])[A-Z0-9/\-]*\d"
+    omitted = {
+        "vendor_tax_id": re.search(GSTIN_SHAPE, upper),
+        "po_number": re.search(po_re + value_after, text, re.I),
+        "work_authorization_reference": re.search(
+            wa_re + value_after, text, re.I
+        ),
+    }
+    for k, seen in omitted.items():
+        if seen and not str(got.get(k) or "").strip():
+            fail(
+                "omitted_but_printed",
+                f"{k} is empty, but the invoice may print one: copy it as printed",
+            )
+
+    # R3: names printed whole, bounded as printed.
+    spans = {}
+    for k in ("vendor_name", "customer_name", "project"):
+        v = got.get(k)
+        if v is None or (k == "vendor_name" and str(v).strip() == "UNKNOWN"):
+            continue
+        spans[k] = _name_spans(v, text, folded)
+        if not spans[k]:
+            fail(
+                "name_not_printed",
+                f"{k} {v!r}: copy the whole name exactly as printed",
+            )
+
+    # R4: dates printed.
+    dates = _dates_in(text)
+    for k in ("invoice_date", "service_period_start", "service_period_end"):
+        v = got.get(k)
+        if v and str(v).strip() not in dates:
+            fail(
+                "date_not_printed",
+                f"{k} {v!r}: copy the date as printed, as YYYY-MM-DD",
+            )
+
+    # R5: line fields printed.
+    for i, ln in enumerate(lines, 1):
+        bad = []
+        for f in ("quantity", "unit_price"):
+            if ln.get(f) is not None and not _num_printed(ln[f], ft):
+                bad.append(f)
+        hsn = ln.get("hsn_sac")
+        if hsn is not None and not (
+            str(hsn).strip().isdigit()
+            and re.search(rf"(?<!\d){re.escape(str(hsn).strip())}(?!\d)", ft)
+        ):
+            bad.append("hsn_sac")
+        desc = ln.get("description")
+        if desc is not None and _fold(str(desc))[0] not in folded[0]:
+            bad.append("description")
+        unit = ln.get("unit")
+        if unit is not None:
+            u = str(unit).strip().lower().rstrip(".")
+            names = next((g for g in _UNIT_ALIASES if u in g), {u})
+            if not u or not any(
+                re.search(rf"(?<![a-z]){re.escape(n)}(?![a-z])", text, re.I)
+                for n in names
+            ):
+                bad.append("unit")
+        if ln.get("line_discount_pct") is not None and not _pct_printed(
+            ln["line_discount_pct"], ft
+        ):
+            bad.append("line_discount_pct")
+        if _amt(ln, "line_discount") and not printed(
+            ln["line_discount"], ft, True
+        ):
+            bad.append("line_discount")
+        for f in bad:
+            fail(
+                "line_not_printed",
+                f"line {i} {f} {ln.get(f)!r}: copy it exactly as printed",
+            )
+
+    # R6: each line is quantity x price - discount, as 4.2 computes it.
+    for i, ln in enumerate(lines, 1):
+        q, p, a = (
+            ln.get(f) for f in ("quantity", "unit_price", "amount_ex_tax")
+        )
+        if q is None or p is None or a is None:
+            continue
+        discount, readable = confidence.line_discount(ln, q, p)
+        if readable and abs(q * p - discount - a) > LINE_TOLERANCE:
+            fail(
+                "line_arithmetic",
+                f"line {i} quantity, unit_price, discount and amount_ex_tax: re-copy each as printed",
+            )
+
+    # R7: 2.1's itemization test.
+    dedup, charges = confidence.charges_and_lines(got)
+    priced = [
+        ln
+        for ln in dedup
+        if ln.get("quantity") is not None and ln.get("unit_price") is not None
+    ]
+    lump = (
+        len(dedup) == 1
+        and str(dedup[0].get("unit") or "").strip().lower().rstrip(".")
+        in _LUMP_SUM_UNITS
+        and _num(dedup[0].get("quantity")) == 1
+    )
+    if lines and (not priced or lump):
+        fail(
+            "not_itemized",
+            "line_items quantity, unit and unit_price: re-copy each as printed",
+        )
+
+    # R8: 4.2's line sum against 4.2's base (no allowance for the discount),
+    # and the printed figures the base is made of.
+    subtotal = got.get("subtotal")
+    base = subtotal if subtotal is not None else got.get("invoice_total_ex_tax")
+    charge_sum = sum(_amt(c, "amount") for c in charges)
+    bad_parts = (
+        abs(sum(_amt(ln, "amount_ex_tax") for ln in dedup) - (_num(base) or 0))
+        > LINE_TOLERANCE
+    )
+    if subtotal is not None:
+        bad_parts |= bool(_amt(got, "subtotal")) and not printed(
+            subtotal, ft, True
+        )
+        bad_parts |= (
+            abs(
+                _amt(got, "subtotal")
+                - _amt(got, "discount")
+                + charge_sum
+                - _amt(got, "invoice_total_ex_tax")
+            )
+            > 1.5
+        )
+    bad_parts |= bool(_amt(got, "discount")) and not printed(
+        got["discount"], ft, True
+    )
+    bad_parts |= any(
+        _amt(c, "amount") and not printed(c["amount"], ft, True)
+        for c in got.get("other_charges") or []
+    )
+    if bad_parts:
+        fail(
+            "subtotal_parts",
+            "subtotal, discount, other_charges, line_items and invoice_total_ex_tax: re-copy each as printed",
+        )
+
+    # R9: GST slabs.
+    rated = [("line", i, ln) for i, ln in enumerate(lines, 1)] + [
+        ("other charge", i, c)
+        for i, c in enumerate(got.get("other_charges") or [], 1)
+    ]
+    for kind, i, row in rated:
+        r = _num(row.get("tax_rate"))
+        if row.get("tax_rate") is not None and (
+            r is None or not any(abs(r - s) < 1e-9 for s in TAX_SLABS)
+        ):
+            fail(
+                "tax_rate_slab",
+                f"{kind} {i} tax_rate {row['tax_rate']!r}: copy the rate as printed, as a fraction (18% is 0.18)",
+            )
+
+    # R10: line rates (a) present when the invoice prints rates, (b) giving
+    # the tax charged.
+    if "%" in text or re.search(r"\b(HSN|SAC)\b", upper):
+        for i, ln in enumerate(lines, 1):
+            if _amt(ln, "amount_ex_tax") and ln.get("tax_rate") is None:
+                fail(
+                    "line_rate_missing",
+                    f"line {i} tax_rate is empty: copy the rate as printed",
+                )
+    expected = _expected_tax(got, dedup, charges)
+    if expected is not None:
+        stated = (
+            _amt(got, "tax_amount")
+            if got.get("tax_amount") is not None
+            else sum(
+                _amt(got, k)
+                for k in ("cgst_amount", "sgst_amount", "igst_amount")
+            )
+        )
+        if abs(expected - stated) > max(1.00, 0.002 * expected):
+            fail(
+                "tax_rate_basis",
+                "each line's tax_rate, and tax_amount: re-copy each as printed",
+            )
+
+    # R11: the place-of-supply state code, as `_components_consistent` reads it.
+    place = str(got.get("place_of_supply") or "")
+    code = "".join(ch for ch in place if ch.isdigit())[:2]
+    if code:
+        supplier = tax_ids.normalize(got.get("vendor_tax_id"))
+        own = supplier[:2] if supplier[:2].isdigit() else ""
+        cgst, sgst, igst = (
+            got.get(k) for k in ("cgst_amount", "sgst_amount", "igst_amount")
+        )
+        wrong = not re.search(rf"(?<!\d){code}(?!\d)", text)
+        if own and not (cgst is None and sgst is None and igst is None):
+            cgst, sgst, igst = cgst or 0, sgst or 0, igst or 0
+            if code == own:
+                wrong |= bool(igst) or abs(cgst - sgst) > 0.02
+            else:
+                wrong |= bool(cgst or sgst)
+        if wrong:
+            fail(
+                "place_of_supply_split",
+                "place_of_supply, cgst_amount, sgst_amount and igst_amount: re-copy each as printed",
+            )
+
+    # R12: currency printed (raw text: `flat` drops the rupee sign).
+    cur = str(got.get("currency") or "").strip().upper()
+    if cur:
+        if cur == "INR":
+            seen = "₹" in text or re.search(r"\b(INR|Rs)\b", text, re.I)
+        else:
+            sign = _CURRENCY_SIGNS.get(cur)
+            seen = (sign and sign in text) or re.search(
+                rf"\b{re.escape(cur)}\b", upper
+            )
+        if not seen:
+            fail(
+                "currency_printed",
+                f"currency {got.get('currency')!r}: copy the currency the invoice prints",
+            )
+
+    # R13: identifiers are whole tokens; PO and WA follow their label.
+    labelled = {
+        "po_number": PO_LABELS,
+        "work_authorization_reference": WA_LABELS,
+    }
+    for k in ("invoice_number", "po_number", "work_authorization_reference"):
+        v = got.get(k)
+        if not v:
+            continue
+        if not _token_run(v, ft) or (
+            k in labelled and not _after_label(v, labelled[k], text)
+        ):
+            fail(
+                "identifier_token",
+                f"{k} {v!r}: copy the whole identifier exactly as printed",
+            )
+
+    # R14: each party's name sits with its own GSTIN.
+    vid = tax_ids.normalize(got.get("vendor_tax_id"))
+    cid = tax_ids.normalize(got.get("customer_tax_id"))
+    anchored = not (vid and vid == cid)
+    for name_key, tid in (("vendor_name", vid), ("customer_name", cid)):
+        if not tid or got.get(name_key) is None:
+            continue
+        ids = [m.start() for m in re.finditer(re.escape(tid), upper)]
+        anchored &= any(
+            abs(i - s) <= 300 or abs(i - e) <= 300
+            for i in ids
+            for s, e in spans.get(name_key, [])
+        )
+    if not anchored:
+        fail(
+            "party_anchor",
+            "vendor_name, vendor_tax_id, customer_name and customer_tax_id: copy each party's name and GSTIN from its own block",
+        )
+
+    # R15: lines in printed order (2.2 compares only the first).
+    starts = [
+        folded[0].find(_fold(str(ln["description"]))[0])
+        for ln in lines
+        if ln.get("description")
+    ]
+    starts = [s for s in starts if s >= 0]
+    if starts != sorted(starts):
+        fail("line_order", "line_items: list the lines in the order printed")
 
 
 def retry_note(failures: list[GateFailure]) -> str:

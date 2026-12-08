@@ -1,27 +1,64 @@
+import ast
+import re
+from pathlib import Path
+
+import pytest
+
 from invoice_processing.extraction_gate import (
+    UNCHECKABLE_STEPS,
     GateFailure,
+    _dates_in,
     check,
     flat,
+    is_uncheckable,
     printed,
     retry_note,
 )
 
 GOOD_GSTIN = "27AAPFU0939F1ZV"  # checksum-valid
+CUSTOMER_GSTIN = "27AAACB1234C1ZF"  # checksum-valid
 BAD_GSTIN = "27AAAAA0000A1Z0"  # fails the checksum
+AUDIT = (
+    Path(__file__).resolve().parents[1]
+    / "docs/superpowers/specs/2026-12-08-inkling-field-audit.md"
+)
+
+
+def line(desc, hsn, qty, unit, price, amount, **over):
+    return {
+        "description": desc,
+        "hsn_sac": hsn,
+        "quantity": qty,
+        "unit": unit,
+        "unit_price": price,
+        "amount_ex_tax": amount,
+        "tax_rate": 0.18,
+    } | over
 
 
 def valid_invoice(**over):
     got = {
         "document_type": "tax_invoice",
+        "invoice_count": 1,
         "invoice_number": "INV-2041",
+        "invoice_date": "2026-01-05",
         "po_number": "PO-7788",
+        "work_authorization_reference": "WO-55",
+        "project": "Tower B Phase 2",
+        "service_period_start": "2025-12-01",
+        "service_period_end": "2025-12-31",
+        "vendor_name": "Acme Industries Pvt Ltd",
         "vendor_tax_id": GOOD_GSTIN,
-        "customer_tax_id": None,
+        "customer_name": "Beta Traders LLP",
+        "customer_tax_id": CUSTOMER_GSTIN,
+        "place_of_supply": "27-Maharashtra",
+        "currency": "INR",
         "line_items": [
-            {"description": "Widget", "amount_ex_tax": 1000.0},
-            {"description": "Gadget", "amount_ex_tax": 2500.5},
+            line("Widget assembly", "8471", 10, "Nos", 100.0, 1000.0),
+            line("Gadget service", "998314", 2.5, "Hrs", 1000.2, 2500.5),
         ],
         "other_charges": [],
+        "subtotal": 3500.5,
         "discount": 0,
         "round_off": 0,
         "invoice_total_ex_tax": 3500.5,
@@ -30,88 +67,303 @@ def valid_invoice(**over):
         "igst_amount": 0,
         "tax_amount": 630.1,
         "invoice_total_inc_tax": 4130.6,
-        "invoice_count": 1,
     }
     return got | over
 
 
-def text_with(got):
-    vals = [
-        got["invoice_number"],
-        got["po_number"],
-        got["vendor_tax_id"],
-        got["customer_tax_id"],
-        *(ln["amount_ex_tax"] for ln in got["line_items"]),
-        got["cgst_amount"],
-        got["sgst_amount"],
-        got["invoice_total_inc_tax"],
-    ]
-    return "Tax Invoice " + " ".join(
-        f"{v:,}" if isinstance(v, float) else str(v) for v in vals if v
+def money(x):
+    return f"{x:,.2f}"
+
+
+def text_for(g):
+    """The invoice as pdfplumber would print it."""
+    rows = "\n".join(
+        f"{i} {ln['description']} {ln['hsn_sac']} {ln['quantity']:g} "
+        f"{ln['unit']} {money(ln['unit_price'])} {money(ln['amount_ex_tax'])}"
+        for i, ln in enumerate(g["line_items"], 1)
     )
+    charges = "".join(
+        f"{c['description']} {money(c['amount'])}\n" for c in g["other_charges"]
+    )
+    terms = "Goods once sold will not be taken back. " * 10
+    return f"""TAX INVOICE
+Acme Industries Pvt Ltd
+12 MIDC Road, Pune
+GSTIN: {g["vendor_tax_id"]}
+Invoice No: {g["invoice_number"]}   Date: 05/01/2026
+PO No: {g["po_number"]}
+Work Order: {g["work_authorization_reference"]}
+{terms}
+Bill To:
+Beta Traders LLP
+GSTIN: {g["customer_tax_id"]}
+Place of Supply: {g["place_of_supply"]}
+Project: Tower B Phase 2
+Service Period: 01/12/2025 to 31/12/2025
+Sr Description HSN Qty Unit Rate Amount
+{rows}
+Subtotal {money(g["subtotal"])}
+{charges}CGST @9% {money(g["cgst_amount"])}
+SGST @9% {money(g["sgst_amount"])}
+Total INR {money(g["invoice_total_inc_tax"])}
+"""
+
+
+TEXT = text_for(valid_invoice())
+
+
+def codes(got, text=TEXT, read_by="pdfplumber"):
+    return [f.code for f in check(got, text, read_by)]
+
+
+def lines_with(i, **over):
+    lines = [dict(ln) for ln in valid_invoice()["line_items"]]
+    lines[i] |= over
+    return lines
+
+
+def test_clean_invoice_has_no_failures():
+    assert check(valid_invoice(), TEXT, "pdfplumber") == []
 
 
 def test_text_layer_bad_gstin_is_certain():
     got = valid_invoice(vendor_tax_id=BAD_GSTIN)
-    fs = check(got, text_with(got), read_by="pdfplumber")
+    fs = check(got, TEXT.replace(GOOD_GSTIN, BAD_GSTIN), "pdfplumber")
     assert any(f.code == "gstin_checksum" and f.certain for f in fs)
 
 
 def test_ocr_bad_gstin_is_suspect():
     got = valid_invoice(vendor_tax_id=BAD_GSTIN)
     for read_by in ("vision", "gemini"):
-        fs = check(got, text_with(got), read_by=read_by)
+        fs = check(got, TEXT.replace(GOOD_GSTIN, BAD_GSTIN), read_by)
         assert fs and all(not f.certain for f in fs)
 
 
 def test_value_not_printed_is_suspect():
-    got = valid_invoice(po_number="PO-9999")
-    text = text_with(valid_invoice())
-    fs = check(got, text, "pdfplumber")
-    assert [f.code for f in fs] == ["not_printed"] and not fs[0].certain
+    fs = check(valid_invoice(po_number="PO-9999"), TEXT, "pdfplumber")
+    assert "not_printed" in [f.code for f in fs]
+    assert all(not f.certain for f in fs)
 
 
 def test_amount_with_spaces_not_glued():
     assert printed(4897.80, flat("Total 4,897.80 18%"), amount=True)
 
 
-def test_clean_invoice_has_no_failures():
-    assert (
-        check(valid_invoice(), text_with(valid_invoice()), "pdfplumber") == []
-    )
-
-
 def test_stops():
-    text = text_with(valid_invoice())
     cases = [
         (valid_invoice(document_type="quotation"), "not_tax_invoice"),
         (valid_invoice(invoice_count=2), "more_than_one_invoice"),
         (valid_invoice(line_items=[]), "no_line_items"),
     ]
     for got, code in cases:
-        assert code in [f.code for f in check(got, text, "pdfplumber")]
+        assert code in codes(got)
 
 
 def test_arithmetic_failures():
-    got = valid_invoice(tax_amount=700.0, invoice_total_inc_tax=4200.6)
-    codes = [f.code for f in check(got, text_with(got), "pdfplumber")]
-    assert "tax_parts" in codes
-    got = valid_invoice(
-        line_items=[{"description": "Widget", "amount_ex_tax": 1000.0}]
+    assert "tax_parts" in codes(
+        valid_invoice(tax_amount=700.0, invoice_total_inc_tax=4200.6)
     )
-    assert "lines_subtotal" in [
-        f.code for f in check(got, text_with(got), "pdfplumber")
-    ]
+    one_line = valid_invoice(line_items=valid_invoice()["line_items"][:1])
+    assert "lines_subtotal" in codes(one_line)
 
 
 def test_other_charges_reconcile_lines():
     got = valid_invoice(
         other_charges=[{"description": "Freight", "amount": 100.0}],
         invoice_total_ex_tax=3600.5,
-        tax_amount=630.1,
-        invoice_total_inc_tax=4230.6,
+        cgst_amount=324.05,
+        sgst_amount=324.05,
+        tax_amount=648.1,
+        invoice_total_inc_tax=4248.6,
     )
-    assert check(got, text_with(got), "pdfplumber") == []
+    assert check(got, text_for(got), "pdfplumber") == []
+
+
+# One field broken per case; every new code is suspect.
+BROKEN = [
+    # R1
+    ("vendor_name_unknown", {"vendor_name": "UNKNOWN"}, "required_missing"),
+    ("invoice_date_missing", {"invoice_date": None}, "required_missing"),
+    # R2
+    ("gstin_omitted", {"vendor_tax_id": None}, "omitted_but_printed"),
+    ("po_omitted", {"po_number": None}, "omitted_but_printed"),
+    (
+        "wa_omitted",
+        {"work_authorization_reference": None},
+        "omitted_but_printed",
+    ),
+    # R3
+    ("brand_prefix", {"vendor_name": "Acme Industries"}, "name_not_printed"),
+    ("tail_only", {"vendor_name": "Industries Pvt Ltd"}, "name_not_printed"),
+    ("customer", {"customer_name": "Gamma Ltd"}, "name_not_printed"),
+    ("project", {"project": "Tower B"}, "name_not_printed"),
+    # R4
+    ("date_swapped", {"invoice_date": "2026-05-01"}, "date_not_printed"),
+    ("period", {"service_period_end": "2025-12-30"}, "date_not_printed"),
+    # R5
+    ("qty", {"line_items": lines_with(0, quantity=11)}, "line_not_printed"),
+    (
+        "price",
+        {"line_items": lines_with(1, unit_price=1000.25)},
+        "line_not_printed",
+    ),
+    ("hsn", {"line_items": lines_with(0, hsn_sac="847")}, "line_not_printed"),
+    (
+        "description",
+        {"line_items": lines_with(0, description="Widgets")},
+        "line_not_printed",
+    ),
+    ("unit", {"line_items": lines_with(0, unit="lot")}, "line_not_printed"),
+    (
+        "discount_pct",
+        {"line_items": lines_with(0, line_discount_pct=0.1)},
+        "line_not_printed",
+    ),
+    (
+        "discount_amt",
+        {"line_items": lines_with(0, line_discount=57.0)},
+        "line_not_printed",
+    ),
+    # R6
+    (
+        "line_product",
+        {"line_items": lines_with(1, quantity=2)},
+        "line_arithmetic",
+    ),
+    # R7
+    (
+        "lump_sum",
+        {
+            "line_items": [
+                line("Gadget service", None, 1, "lot", 3500.5, 3500.5)
+            ]
+        },
+        "not_itemized",
+    ),
+    (
+        "unpriced",
+        {
+            "line_items": [
+                ln | {"quantity": None, "unit_price": None}
+                for ln in valid_invoice()["line_items"]
+            ]
+        },
+        "not_itemized",
+    ),
+    # R8
+    ("subtotal_wrong", {"subtotal": 3400.5}, "subtotal_parts"),
+    (
+        # The old lines_subtotal allows for the discount here; 4.2 does not.
+        "discount_no_subtotal",
+        {"subtotal": None, "discount": 500.0, "invoice_total_ex_tax": 3000.5},
+        "subtotal_parts",
+    ),
+    ("discount_not_printed", {"discount": 12.34}, "subtotal_parts"),
+    # R9
+    (
+        "rate_percent",
+        {"line_items": lines_with(0, tax_rate=18)},
+        "tax_rate_slab",
+    ),
+    # R10
+    (
+        "rate_missing",
+        {"line_items": lines_with(0, tax_rate=None)},
+        "line_rate_missing",
+    ),
+    (
+        "rate_wrong",
+        {
+            "line_items": [
+                ln | {"tax_rate": 0.12} for ln in valid_invoice()["line_items"]
+            ]
+        },
+        "tax_rate_basis",
+    ),
+    # R11
+    (
+        "place_not_printed",
+        {"place_of_supply": "29-Karnataka"},
+        "place_of_supply_split",
+    ),
+    (
+        "split_wrong",
+        {"cgst_amount": 0, "sgst_amount": 0, "igst_amount": 630.1},
+        "place_of_supply_split",
+    ),
+    # R12
+    ("currency", {"currency": "USD"}, "currency_printed"),
+    # R13
+    ("invoice_no_cut", {"invoice_number": "2041"}, "identifier_token"),
+    ("po_unlabelled", {"po_number": "INV-2041"}, "identifier_token"),
+    # R14
+    ("same_gstin", {"customer_tax_id": GOOD_GSTIN}, "party_anchor"),
+    ("name_swapped", {"vendor_name": "Beta Traders LLP"}, "party_anchor"),
+    # R15
+    (
+        "order",
+        {"line_items": valid_invoice()["line_items"][::-1]},
+        "line_order",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "over,code", [b[1:] for b in BROKEN], ids=[b[0] for b in BROKEN]
+)
+def test_broken_field_is_caught(over, code):
+    fs = check(valid_invoice(**over), TEXT, "pdfplumber")
+    assert code in [f.code for f in fs]
+    assert all(not f.certain for f in fs if f.code != "gstin_checksum")
+
+
+def test_place_split_uses_printed_place():
+    text = TEXT.replace("27-Maharashtra", "29-Karnataka")
+    got = valid_invoice(place_of_supply="29-Karnataka")
+    assert "place_of_supply_split" in codes(got, text)
+
+
+def test_name_bounded_by_punctuation_passes():
+    text = TEXT.replace(
+        "Acme Industries Pvt Ltd\n", "M/s. Acme Industries Pvt. Ltd., Pune\n"
+    )
+    assert codes(valid_invoice(), text) == []
+
+
+def test_rs_needs_word_boundary():
+    assert codes(valid_invoice(), TEXT.replace("INR", "Rs.")) == []
+    assert "currency_printed" in codes(
+        valid_invoice(), TEXT.replace("INR", "Mrs")
+    )
+
+
+def test_identifier_punctuation_stripped():
+    text = TEXT.replace("INV-2041 ", "INV-2041: ")
+    assert codes(valid_invoice(), text) == []
+
+
+def test_date_forms():
+    assert _dates_in(
+        "2026-01-05 05/01/2026 6-1-26 7 Jan 2026 08-Jan-2026 January 9, 2026"
+    ) == {
+        "2026-01-05",
+        "2026-01-06",
+        "2026-01-07",
+        "2026-01-08",
+        "2026-01-09",
+    }
+
+
+def test_unchecked_steps_match_audit():
+    block = re.search(r"UNCHECKABLE_STEPS = (\{.*\})", AUDIT.read_text())
+    assert UNCHECKABLE_STEPS == frozenset(ast.literal_eval(block.group(1)))
+
+
+def test_is_uncheckable():
+    assert is_uncheckable({"step": "1.2"})
+    assert is_uncheckable({"step": "2.2", "outcome": "other_customer"})
+    assert not is_uncheckable({"step": "2.2", "outcome": "po_not_found"})
+    assert not is_uncheckable({"step": "1.4"})
 
 
 def test_retry_note_is_neutral():
