@@ -257,15 +257,25 @@ def _row_matches(ln: dict, text: str) -> bool:
             window = "\n".join(rows[start : start + width])
             for _, e in _name_spans(desc, window, _fold(window), row=True):
                 seg = flat(window[e:])
+                rest = seg.lstrip()
+                # A number right after the description is a column edge only
+                # if it is this line's first numeric column; any other number
+                # means the description was cut short ("Pipe" of "Pipe 25 mm").
+                lead = len(seg) - len(rest)
+                next_is_number = bool(
+                    rest and _NUMBER_TOKEN.fullmatch(rest.split()[0])
+                )
                 for m in re.finditer(amount, seg):
-                    pos, mid = 0, seg[: m.start()]
-                    for pat in cols:
+                    pos, mid, first = 0, seg[: m.start()], m.start()
+                    for n, pat in enumerate(cols):
                         hit = re.compile(pat).search(mid, pos)
                         if not hit:
                             break
+                        first = hit.start() if n == 0 else first
                         pos = hit.end()
                     else:
-                        return True
+                        if not next_is_number or first == lead:
+                            return True
     return False
 
 

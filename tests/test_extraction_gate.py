@@ -394,6 +394,23 @@ def test_is_uncheckable():
     assert not is_uncheckable({"step": "3.2", "outcome": "matched"})
 
 
+@pytest.mark.parametrize(
+    "short,printed_as",
+    [
+        ("Pipe", "Pipe 25 mm GI"),
+        ("Widget", "Widget 2 assembly"),
+        ("Cable", "Cable 10 m Cat6"),
+        ("Widget", "Widget 2000 series"),
+    ],
+)
+def test_description_cut_before_a_number_fails(short, printed_as):
+    text = TEXT.replace("1 Widget assembly 8471", f"1 {printed_as} 8471")
+    got = valid_invoice(line_items=lines_with(0, description=short))
+    assert "line_row_mismatch" in codes(got, text)
+    full = valid_invoice(line_items=lines_with(0, description=printed_as))
+    assert codes(full, text) == []
+
+
 def test_wrapped_description_passes():
     lines = lines_with(0, description="Widget assembly with mounting kit")
     got = valid_invoice(line_items=lines)
