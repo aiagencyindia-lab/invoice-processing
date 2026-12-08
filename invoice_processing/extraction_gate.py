@@ -174,27 +174,16 @@ def _fold(text: str) -> tuple[str, list[int]]:
     return "".join(text[i].lower() for i in pos), pos
 
 
-_NUMBER_TOKEN = re.compile(r"[\d.,]*\d[\d.,]*")
-
-
-def _edge(gap: str, neighbour: str, token: str = "") -> bool:
+def _edge(gap: str, neighbour: str) -> bool:
     """A name may end here: text edge, line edge, punctuation, or a column
     gap (tab or 2+ spaces). One space before another word is not an edge, so
-    a brand name that is the start of the legal name does not count. In a
-    table row (`token` given) a plain number next to the name is a column, so
-    one space before it is an edge."""
+    a brand name that is the start of the legal name does not count."""
     return (
-        not neighbour
-        or not neighbour.isalnum()
-        or "\t" in gap
-        or len(gap) >= 2
-        or bool(token and _NUMBER_TOKEN.fullmatch(token))
+        not neighbour or not neighbour.isalnum() or "\t" in gap or len(gap) >= 2
     )
 
 
-def _name_spans(
-    value, text: str, folded, row: bool = False
-) -> list[tuple[int, int]]:
+def _name_spans(value, text: str, folded) -> list[tuple[int, int]]:
     """Raw-text spans where `value` is printed whole, as a name."""
     ftxt, pos = folded
     want, _ = _fold(str(value))
@@ -203,13 +192,8 @@ def _name_spans(
         s, e = pos[k], pos[k + len(want) - 1] + 1
         before, after = text[:s], text[e:]
         lb, ra = before.rstrip(" \t"), after.lstrip(" \t")
-        # On the left only a serial number (first token of its line) is a
-        # column edge: "Phase Motor" of "1 3 Phase Motor" is cut short.
-        line_toks = lb.split("\n")[-1].split()
-        left = line_toks[0] if row and len(line_toks) == 1 else ""
-        right = ra.split()[0] if row and ra.split() else ""
-        if _edge(before[len(lb) :], lb[-1:], left) and _edge(
-            after[: len(after) - len(ra)], ra[:1], right
+        if _edge(before[len(lb) :], lb[-1:]) and _edge(
+            after[: len(after) - len(ra)], ra[:1]
         ):
             spans.append((s, e))
         k = ftxt.find(want, k + 1)
@@ -235,13 +219,56 @@ def _number_re(value, digits: bool = False) -> str | None:
     return rf"(?<![A-Za-z0-9.])(?:{alts})(?![A-Za-z0-9]|\.\d)"
 
 
-def _row_matches(ln: dict, text: str) -> bool:
-    """Is this line printed as one row (or a row wrapped over up to 3 text
-    lines): its whole description, then hsn_sac, quantity and unit_price in
-    that column order, then its amount_ex_tax? Each number must sit in the
-    row, so swapped columns or another line's HSN do not pass."""
-    desc, amount = ln.get("description"), _number_re(ln.get("amount_ex_tax"))
-    if not desc or amount is None:
+_NUMBER_TOKEN = re.compile(r"[\d.]*\d[\d.]*%?")
+_DECIMAL_TOKEN = re.compile(r"\d*\.\d+%?")
+_HEADER_WORD = re.compile(
+    r"\b(?:DESCRIPTION|PARTICULARS|HSN|SAC|QTY|QUANTITY|RATE|PRICE|AMOUNT"
+    r"|VALUE|TOTAL)\b"
+)
+
+
+def _closes(line: str | None) -> bool:
+    """Can this `flat` text line next to a row not be more of the row's
+    description? True for no line at all, and for a line that ends in a
+    figure: a decimal number, or the last of 3+ numbers (another row, a
+    total). "Grade 53" and a lone serial number do not close a row."""
+    if line is None:
+        return True
+    toks = line.split()
+    nums = [t for t in toks if _NUMBER_TOKEN.fullmatch(t)]
+    return (
+        bool(nums)
+        and toks[-1] == nums[-1]
+        and bool(_DECIMAL_TOKEN.fullmatch(toks[-1]) or len(nums) >= 3)
+    )
+
+
+def _is_header(line: str | None) -> bool:
+    """A table header: 2+ column titles and no digits."""
+    return (
+        line is not None
+        and not any(c.isdigit() for c in line)
+        and len(set(_HEADER_WORD.findall(line))) >= 2
+    )
+
+
+def _row_matches(ln: dict, rows: list[str], index: int) -> bool:
+    """Is this line printed as one row whose description cell EQUALS the
+    extracted description (folded)? `rows`: the non-blank text lines, `flat`.
+
+    One text line holds the numbers: hsn_sac, quantity and unit_price (those
+    set) in that column order, then amount_ex_tax, each a bounded token. The
+    cell is that line up to its first numeric column, plus up to 2 whole
+    wrapped text lines before or after it. A leading serial number is skipped
+    only when it equals `index` (1-based); otherwise it is part of the cell.
+    The row must be whole: the line after it must close it, and (without a
+    serial) the line before must be a header or close the previous row, so a
+    dropped wrapped line fails. Equality, not containment: a cut-short
+    description never passes.
+    """
+    want = _fold(str(ln.get("description") or ""))[0]
+    amount = _number_re(ln.get("amount_ex_tax"))
+    if not want or amount is None:
         return False
     cols = []
     for key, digits in (
@@ -253,32 +280,45 @@ def _row_matches(ln: dict, text: str) -> bool:
             pat = _number_re(ln[key], digits)
             if pat is None:
                 return False
-            cols.append(pat)
-    rows = text.splitlines()
-    for start in range(len(rows)):
-        for width in (1, 2, 3):
-            window = "\n".join(rows[start : start + width])
-            for _, e in _name_spans(desc, window, _fold(window), row=True):
-                seg = flat(window[e:])
-                rest = seg.lstrip()
-                # A number right after the description is a column edge only
-                # if it is this line's first numeric column; any other number
-                # means the description was cut short ("Pipe" of "Pipe 25 mm").
-                lead = len(seg) - len(rest)
-                next_is_number = bool(
-                    rest and _NUMBER_TOKEN.fullmatch(rest.split()[0])
-                )
-                for m in re.finditer(amount, seg):
-                    pos, mid, first = 0, seg[: m.start()], m.start()
-                    for n, pat in enumerate(cols):
-                        hit = re.compile(pat).search(mid, pos)
-                        if not hit:
-                            break
-                        first = hit.start() if n == 0 else first
-                        pos = hit.end()
-                    else:
-                        if not next_is_number or first == lead:
-                            return True
+            cols.append(re.compile(pat))
+    serial = re.compile(rf"\s*{index}[.)]?(?:\s+|$)")
+    for at, line in enumerate(rows):
+        # Columns are matched right to left from the amount, so a number
+        # inside the description ("Pipe 8471 grade", "Bolt 10 x 40") is not
+        # taken for a column. Every way to place them must agree on where
+        # the first column starts.
+        firsts = set()
+        for m in re.finditer(amount, line):
+            end = m.start()
+            for pat in reversed(cols):
+                hits = list(pat.finditer(line, 0, end))
+                if not hits:
+                    break
+                end = hits[-1].start()
+            else:
+                firsts.add(end)
+        if len(firsts) != 1:
+            continue
+        # ponytail: all of a row's numbers must sit on one text line; a row
+        # whose numbers wrap fails to review.
+        head = line[: firsts.pop()]
+        for before in range(3):
+            for after in range(3 - before):
+                lo, hi = at - before, at + after
+                if lo < 0 or hi >= len(rows):
+                    continue
+                if not _closes(rows[hi + 1] if hi + 1 < len(rows) else None):
+                    continue
+                parts = [*rows[lo:at], head, *rows[at + 1 : hi + 1]]
+                cell = "\n".join(parts)
+                sm = serial.match(parts[0])
+                if sm and _fold(cell[sm.end() :])[0] == want:
+                    return True
+                prev = rows[lo - 1] if lo else None
+                if (_closes(prev) or _is_header(prev)) and _fold(cell)[
+                    0
+                ] == want:
+                    return True
     return False
 
 
@@ -561,8 +601,9 @@ def _audit_rules(
             )
 
     # Ruling 12: each line is one printed row, columns in order.
+    rows = [flat(r) for r in text.splitlines() if r.strip()]
     for i, ln in enumerate(lines, 1):
-        if not _row_matches(ln, text):
+        if not _row_matches(ln, rows, i):
             fail(
                 "line_row_mismatch",
                 f"line {i} description, hsn_sac, quantity, unit_price and amount_ex_tax: copy each from the same printed row",

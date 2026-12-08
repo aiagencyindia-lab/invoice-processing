@@ -432,6 +432,77 @@ def test_wrapped_description_passes():
     assert codes(got, text) == []
 
 
+ROW1 = "1 Widget assembly 8471"
+ROW1_NUMBERS = "8471 10 Nos 100.00 1,000.00"
+
+
+# Ruling 13: the description must EQUAL its printed cell (score.py marks a
+# shorter one wrong). (printed row, extracted description, passes?)
+@pytest.mark.parametrize(
+    "row,desc,ok",
+    [
+        # No serial column: a leading number is part of the description.
+        ("3 Phase Motor 8471", "3 Phase Motor", True),
+        ("3 Phase Motor 8471", "Phase Motor", False),
+        ("Widget assembly 8471", "Widget assembly", True),
+        # Serial number on its own text line.
+        ("1\n3 Phase Motor 8471", "3 Phase Motor", True),
+        ("1\n3 Phase Motor 8471", "Phase Motor", False),
+        ("1 3\nPhase Motor 8471", "Phase Motor", False),
+        # A leading number that is not this line's index is not a serial.
+        ("7 Widget assembly 8471", "Widget assembly", False),
+        # Wrapped before the numbers: neither text line may be dropped.
+        (
+            "1 Widget assembly with\nmounting kit 8471",
+            "Widget assembly with mounting kit",
+            True,
+        ),
+        ("1 Widget assembly with\nmounting kit 8471", "mounting kit", False),
+        (
+            "1 Widget assembly with\nmounting kit 8471",
+            "Widget assembly with",
+            False,
+        ),
+        ("1 Heavy Duty\nMotor 8471", "Heavy Duty Motor", True),
+        ("1 Heavy Duty\nMotor 8471", "Motor", False),
+        ("1 Heavy Duty\nMotor 8471", "Heavy Duty", False),
+        ("Heavy Duty\nMotor 8471", "Motor", False),
+        # A number inside the description equal to the line's own first
+        # column is not that column.
+        ("1 Pipe 8471 grade 8471", "Pipe 8471 grade", True),
+        ("1 Pipe 8471 grade 8471", "Pipe", False),
+    ],
+)
+def test_description_equals_its_printed_cell(row, desc, ok):
+    text = TEXT.replace(ROW1, row)
+    got = valid_invoice(line_items=lines_with(0, description=desc))
+    assert ("line_row_mismatch" not in codes(got, text)) is ok
+    if ok:
+        assert codes(got, text) == []
+
+
+# Wrapped after the numbers: the continuation line may not be dropped, even
+# when it ends in a number.
+@pytest.mark.parametrize("tail", ["mounting kit", "Grade 53"])
+def test_continuation_after_the_numbers(tail):
+    text = TEXT.replace(
+        f"{ROW1} {ROW1_NUMBERS[5:]}",
+        f"1 Widget assembly with {ROW1_NUMBERS}\n{tail}",
+    )
+    assert text != TEXT
+    full = lines_with(0, description=f"Widget assembly with {tail}")
+    assert codes(valid_invoice(line_items=full), text) == []
+    cut = lines_with(0, description="Widget assembly with")
+    assert "line_row_mismatch" in codes(valid_invoice(line_items=cut), text)
+
+
+def test_bolt_quantity_inside_description():
+    text = TEXT.replace(ROW1, "1 Bolt 10 x 40 8471")
+    for desc, ok in (("Bolt 10 x 40", True), ("Bolt", False)):
+        got = valid_invoice(line_items=lines_with(0, description=desc))
+        assert (codes(got, text) == []) is ok
+
+
 def test_retry_note_is_neutral():
     note = retry_note([GateFailure("tax_parts", "tax_amount: re-copy", False)])
     assert "do not correct the invoice" in note and "add up" not in note.lower()
