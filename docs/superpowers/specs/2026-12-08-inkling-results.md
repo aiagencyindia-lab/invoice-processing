@@ -130,3 +130,72 @@ expecting an unprinted HSN.
   explains (negative discounts, WA misreads).
 - The offline re-gate does not replay the retry. A reading the new gate
   fails counts as failed, which errs toward review.
+
+## End to end (Task 9): the whole pipeline with `EXTRACTION_MODEL=inkling`
+
+Run `benchmark/runs/inkling-e2e` (not committed; `benchmark/runs/` is ignored):
+`python -m benchmark.harness.run --run inkling-e2e --profile
+benchmark/harness/profiles/after.json --subset-file <ids>`, at 1bc3579, on the
+union of the two sets above (100 seed-21 + 45 clean, 15 shared: **130
+invoices**). Gemini steps on `ledgerly-513708` (`gemini-3.5-flash`,
+`gemini-3.1-pro-preview`, `LOCATION=global`), the same models as the baseline.
+
+Baseline: `benchmark/runs/prod-2026-11-05` (Gemini Pro extraction, same
+profile `after.json`, same models), restricted to the same 130 ids.
+`benchmark.harness.compare` takes two whole runs and has no id filter, so the
+restricted numbers were computed from each run's `raw/*.jsonl` and
+`extraction.csv`. The profile is `after.json`, not `baseline.json` as the plan
+wrote, because the Gemini run it is compared with used `after.json`.
+
+**Touchless** = final ACCEPT and `_routing` AUTO (posted with no person).
+**Wrong field** = any field `score.py` scores is wrong in `extraction.csv`
+(header, totals, line count, line accuracy below 1), cross-checked with
+`hf_model.score`, which also scores the five line fields.
+
+| 130 invoices | Gemini (prod-2026-11-05) | Inkling (inkling-e2e) |
+|---|---|---|
+| touchless | 40 | **31** |
+| touchless, clean (of 45) | 39 | 31 |
+| touchless on a faulty invoice | 1 | 0 |
+| touchless with a wrong scored field | 1 (MFG-INV-019, `sgst_amount`) | **0** |
+| ACCEPT (any routing) | 46 (43 right) | 44 (41 right; the 3 wrong routed REVIEW) |
+| REJECT | 84 (82 right) | 26 (26 right) |
+| SET_ASIDE (to a person, no letter) | - | 60 (56 expected REJECT, 4 expected ACCEPT) |
+| decided correctly (ACCEPT/REJECT) | 125 | 67 |
+| gate passed | - | 45 of 127 read (3 had no invoice to read: step 1 found 0 invoices) |
+| cost per invoice, all models + Vision | $0.00471 | $0.00505 |
+| of which Inkling (retries included) | - | $0.00272 |
+| median processing time | 64 s | 36 s |
+
+**Suspect gate and REJECT.** 11 invoices ended REJECT with a suspect failure
+in `_gate`. None is a rejection of the read: 8 are step 1.5 "Multiple
+invoices in submission" (classification decides it, not the read;
+`CLASSIFICATION_STEPS` exempts it by design), and 3 (SVC-INV-075,
+SVC-INV-080, TECH-INV-073) are ingest duplicates, byte-identical resubmissions
+the harness records as "Invoice already processed" before the pipeline runs.
+All 11 are expected REJECT and Gemini rejected them the same way. Phase 2-4
+REJECTs whose read the gate doubted: **0**. The other two REJECTs with a
+failed gate (SVC-INV-022, SVC-INV-033) failed only `gstin_checksum` on the
+text layer, a certain failure.
+
+What the numbers say:
+
+- **0 wrong touchless**, against 1 for Gemini. Every touchless Inkling
+  invoice is a clean text-layer invoice whose read passed the gate.
+- **9 fewer touchless** (31 vs 40). All 13 clean scans fail the gate
+  (`line_row_mismatch`, see Limits), so no scan is touchless; 10 of them still
+  ACCEPT, routed to review, and 3 are set aside. One clean text-layer invoice
+  (TECH-INV-018) also failed the gate. Of these 14, Gemini posted 8
+  untouched.
+- **60 set aside.** 56 are invoices Gemini rejected correctly; with a suspect
+  read they now wait for a person instead of getting a rejection letter. That
+  is the rule working as written, and it is the price: a clerk sees each one.
+- **No saving per invoice.** Inkling replaces the Pro extraction, but at
+  $0.00272 per invoice (45 of the 82 failed reads were retried) it costs
+  about what the Pro read did; the rest ($0.00233) is classification, work authorization,
+  later Gemini steps and Vision. If those cost the same in both runs, the Pro
+  read cost about $0.0024 ($0.00471 less $0.00233). Gemini 3.x costs in both runs are estimates
+  at 2.5 prices (`MODEL_PRICING` has no 3.x entries).
+- The harness scorer does not know SET_ASIDE: it counts the 60 as "no
+  decision" and prints "INVALID RUN". The numbers above count them as their
+  own outcome.
