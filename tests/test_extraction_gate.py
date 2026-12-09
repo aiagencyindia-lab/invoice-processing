@@ -547,6 +547,118 @@ def test_bolt_quantity_inside_description():
         assert (codes(got, text) == []) is ok
 
 
+# The layout of a real text-layer invoice (benchmark MFG-INV-042 and
+# TECH-INV-038, trimmed): pdfplumber joins table columns with ONE space.
+# The vendor name runs into the document title, Bill To and Ship To print the
+# customer name twice on a line, the Work Authorization label wraps around its
+# value, dates use dots, and the description column wraps a word a line.
+REAL_TEXT = f"""## Page 1
+
+Acme Industries Pvt Ltd TAX INVOICE
+AI 12 MIDC Road, Pune 411001, Maharashtra
+GSTIN: {GOOD_GSTIN}
+billing@acme.example | +91 74996 58056
+Invoice No. INV-2041 Invoice Date 05.01.2026
+PO Reference PO-7788 Place of Supply 27-Maharashtra
+Work WO-55 Project Tower B Phase 2
+Authorization
+Service Period 01.12.2025 to 31.12.2025 Reverse Charge No
+Bill To Ship To / Service Location
+Beta Traders LLP Beta Traders LLP
+Plot 112, GIDC Industrial Estate Phase II, Plot 112, GIDC Industrial Estate Phase II,
+GSTIN: {CUSTOMER_GSTIN}
+# Description HSN/SACQty Unit Rate Disc. Taxable Amt GST % CGST SGST
+1 Widget 8471 10 Nos 100.00 - 1,000.00 18% 90.00 90.00
+assembly
+2 Gadget 998314 2.5 Hrs 1,000.20 - 2,500.50 18% 225.05 225.05
+service
+Sub Total ₹3,500.50
+CGST ₹315.05
+SGST ₹315.05
+GRAND TOTAL ₹4,130.60
+Bank Details We declare that this invoice shows the actual price of the
+Beneficiary: Acme Industries Pvt Ltd goods/services described and that all
+IFSC: DTBK0117671 For Acme Industries Pvt Ltd
+Authorised Signatory
+"""
+
+
+def test_real_text_layer_layout_passes():
+    assert codes(valid_invoice(), REAL_TEXT) == []
+
+
+# One space joins the columns, but a cut-short or brand-only name still
+# fails: no printing of it both starts and ends at an edge.
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"vendor_name": "Acme"},
+        {"vendor_name": "Acme Industries"},
+        {"vendor_name": "Industries Pvt Ltd"},
+        {"customer_name": "Beta Traders"},
+        {"customer_name": "Traders LLP"},
+        {"project": "Tower B"},
+        {"project": "B Phase 2"},
+    ],
+)
+def test_real_layout_cut_name_fails(over):
+    assert "name_not_printed" in codes(valid_invoice(**over), REAL_TEXT)
+
+
+def test_real_layout_swapped_parties_fail():
+    got = valid_invoice(
+        vendor_name="Beta Traders LLP", customer_name="Acme Industries Pvt Ltd"
+    )
+    assert "party_anchor" in codes(got, REAL_TEXT)
+
+
+def test_real_layout_wrong_date_and_reference_fail():
+    got = valid_invoice(invoice_date="2026-01-06")
+    assert "date_not_printed" in codes(got, REAL_TEXT)
+    got = valid_invoice(work_authorization_reference="55")
+    assert "identifier_token" in codes(got, REAL_TEXT)
+
+
+# A narrow description column: a word a line, over more than 3 text lines.
+def test_description_wrapped_a_word_a_line():
+    text = REAL_TEXT.replace(
+        "\nassembly\n", "\nassembly\nwith\nmounting\nkit\n"
+    )
+    full = lines_with(0, description="Widget assembly with mounting kit")
+    assert codes(valid_invoice(line_items=full), text) == []
+    cut = lines_with(0, description="Widget assembly with mounting")
+    assert "line_row_mismatch" in codes(valid_invoice(line_items=cut), text)
+
+
+# The same description on several lines is in order (MFG-INV-017); a first
+# line that is not the first printed is not.
+def test_line_order_with_a_repeated_description():
+    rows = (
+        "1 Widget assembly 8471 10 Nos 100.00 1,000.00\n"
+        "2 Gadget service 998314 2.5 Hrs 1,000.20 2,500.50\n"
+        "3 Widget assembly 8471 10 Nos 100.00 1,000.00"
+    )
+    text = TEXT.replace(rows[: rows.index("\n3")], rows)
+    lines = valid_invoice()["line_items"]
+    assert "line_order" not in codes(
+        valid_invoice(line_items=[*lines, lines[0]]), text
+    )
+    assert "line_order" in codes(
+        valid_invoice(line_items=[lines[1], lines[0], lines[0]]), text
+    )
+
+
+# A row that ends in its rate column ("... 2,500.50 18%"), with no serial
+# (a freight line, MFG-INV-027), closes the row above it.
+def test_row_ending_in_a_rate_column_closes_the_row_above():
+    text = TEXT.replace(
+        "2 Gadget service 998314 2.5 Hrs 1,000.20 2,500.50",
+        "Gadget service 998314 2.5 Hrs 1,000.20 2,500.50 18%",
+    )
+    assert text != TEXT
+    assert codes(valid_invoice(), text) == []
+
+
 def test_retry_note_is_neutral():
     note = retry_note([GateFailure("tax_parts", "tax_amount: re-copy", False)])
     assert "do not correct the invoice" in note and "add up" not in note.lower()

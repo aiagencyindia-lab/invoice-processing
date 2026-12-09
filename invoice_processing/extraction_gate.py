@@ -176,28 +176,43 @@ def _fold(text: str) -> tuple[str, list[int]]:
 
 def _edge(gap: str, neighbour: str) -> bool:
     """A name may end here: text edge, line edge, punctuation, or a column
-    gap (tab or 2+ spaces). One space before another word is not an edge, so
-    a brand name that is the start of the legal name does not count."""
+    gap (tab or 2+ spaces)."""
     return (
         not neighbour or not neighbour.isalnum() or "\t" in gap or len(gap) >= 2
     )
 
 
-def _name_spans(value, text: str, folded) -> list[tuple[int, int]]:
-    """Raw-text spans where `value` is printed whole, as a name."""
+def _name_spans(
+    value, text: str, folded, labels: tuple[str, ...] = ()
+) -> list[tuple[int, int]]:
+    """Raw-text spans where `value` is printed, if it is a whole name.
+
+    A PDF's text layer joins table columns with one space ("Acme Pvt Ltd TAX
+    INVOICE", or the same name under Bill To and Ship To on one line), so one
+    printing alone cannot show where a name ends. The name is whole when some
+    printing of it starts at an edge and some printing of it ends at an edge
+    (`_edge`, or one of `labels` as the word before it). A brand name that is
+    the start of the legal name never ends at an edge, and a name cut at the
+    front never starts at one, so both still fail."""
     ftxt, pos = folded
     want, _ = _fold(str(value))
-    spans, k = [], ftxt.find(want) if want else -1
+    spans, starts, ends = [], False, False
+    k = ftxt.find(want) if want else -1
     while k >= 0:
         s, e = pos[k], pos[k + len(want) - 1] + 1
         before, after = text[:s], text[e:]
         lb, ra = before.rstrip(" \t"), after.lstrip(" \t")
-        if _edge(before[len(lb) :], lb[-1:]) and _edge(
-            after[: len(after) - len(ra)], ra[:1]
-        ):
-            spans.append((s, e))
+        if before.endswith("@"):  # an email domain is not a printed name
+            k = ftxt.find(want, k + 1)
+            continue
+        word = lb.rsplit(None, 1)[-1:]
+        starts |= _edge(before[len(lb) :], lb[-1:]) or (
+            bool(word) and word[0].upper() in labels
+        )
+        ends |= _edge(after[: len(after) - len(ra)], ra[:1])
+        spans.append((s, e))
         k = ftxt.find(want, k + 1)
-    return spans
+    return spans if starts and ends else []
 
 
 def _number_re(value, digits: bool = False) -> str | None:
@@ -219,8 +234,12 @@ def _number_re(value, digits: bool = False) -> str | None:
     return rf"(?<![A-Za-z0-9.])(?:{alts})(?![A-Za-z0-9]|\.\d)"
 
 
-# A `flat` text line that ends in a money figure: a row's amount, a total.
-_MONEY_END = re.compile(r"(?:^|\s)\d+\.\d{2}\s*$")
+# A `flat` text line that ends in a money figure (a row's amount, a total),
+# or in one followed by a rate column ("1,000.00 18%").
+_MONEY_END = re.compile(r"(?:^|\s)\d+\.\d{2}(?:\s+\d+(?:\.\d+)?%)?\s*$")
+# A description cell wraps over this many text lines at most, beside the one
+# that holds the numbers (a narrow column prints one or two words a line).
+_MAX_WRAP = 6
 _HEADER_WORD = re.compile(
     r"\b(?:DESCRIPTION|PARTICULARS|HSN|SAC|QTY|QUANTITY|RATE|PRICE|AMOUNT"
     r"|VALUE|TOTAL)\b"
@@ -242,7 +261,7 @@ def _row_matches(ln: dict, rows: list[str], index: int) -> bool:
 
     One text line holds the numbers: hsn_sac, quantity and unit_price (those
     set) in that column order, then amount_ex_tax, each a bounded token. The
-    cell is that line up to its first numeric column, plus up to 2 whole
+    cell is that line up to its first numeric column, plus up to `_MAX_WRAP` whole
     wrapped text lines before or after it. A leading serial number is skipped
     only when it equals `index` (1-based); otherwise it is part of the cell.
     The row must be whole, so a dropped wrapped line fails. The line after
@@ -289,8 +308,8 @@ def _row_matches(ln: dict, rows: list[str], index: int) -> bool:
         # ponytail: all of a row's numbers must sit on one text line; a row
         # whose numbers wrap fails to review.
         head = line[: firsts.pop()]
-        for before in range(3):
-            for after in range(3 - before):
+        for before in range(_MAX_WRAP + 1):
+            for after in range(_MAX_WRAP + 1 - before):
                 lo, hi = at - before, at + after
                 if lo < 0 or hi >= len(rows):
                     continue
@@ -332,7 +351,7 @@ def _dates_in(text: str) -> set[str]:
     for y, m, d in re.findall(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)", t):
         add(y, m, d)
     for d, _, m, y in re.findall(
-        rf"(?<!\d)(\d{{1,2}})([/-])(\d{{1,2}})\2{yr}", t
+        rf"(?<!\d)(\d{{1,2}})([/.-])(\d{{1,2}})\2{yr}", t
     ):
         add(y, m, d)
     for d, m, y in re.findall(rf"(?<!\d)(\d{{1,2}})[\s-]*{_MON}[\s,-]*{yr}", t):
@@ -368,7 +387,11 @@ def _after_label(value, labels: tuple[str, ...], text: str) -> bool:
         + r"\s*".join(chars)
         + r"(?![A-Za-z0-9])"
     )
-    return bool(re.search(pattern, text, re.I))
+    # A value that starts with its own label ("WA-A-2026-011") names itself:
+    # a text layer can wrap the printed label around it ("Work WA-A-2026-011
+    # ...", then "Authorization" on the next line).
+    own = re.match(_labels(labels), str(value).strip(), re.I)
+    return bool(own or re.search(pattern, text, re.I))
 
 
 def _expected_tax(got: dict, lines: list, charges: list) -> float | None:
@@ -541,7 +564,9 @@ def _audit_rules(
         v = got.get(k)
         if v is None or (k == "vendor_name" and str(v).strip() == "UNKNOWN"):
             continue
-        spans[k] = _name_spans(v, text, folded)
+        spans[k] = _name_spans(
+            v, text, folded, ("PROJECT",) if k == "project" else ()
+        )
         if not spans[k]:
             fail(
                 "name_not_printed",
@@ -790,7 +815,9 @@ def _audit_rules(
         for ln in lines
         if ln.get("description")
     ]
-    starts = [s for s in starts if s >= 0]
+    # One position per distinct description: a description printed on
+    # several lines is found at its first printing each time.
+    starts = list(dict.fromkeys(s for s in starts if s >= 0))
     if starts != sorted(starts):
         fail("line_order", "line_items: list the lines in the order printed")
 
