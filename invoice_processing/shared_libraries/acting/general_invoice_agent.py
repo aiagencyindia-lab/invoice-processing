@@ -38,7 +38,7 @@ import sys
 import time
 import traceback
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -67,7 +67,9 @@ try:
         decisions,
         duplicates,
         extraction_cleanup,
+        extraction_gate,
         gemini,
+        inkling,
         po_book,
         po_matching,
         tax_ids,
@@ -103,7 +105,9 @@ except ImportError:  # executed as a script: no parent package context
         decisions,
         duplicates,
         extraction_cleanup,
+        extraction_gate,
         gemini,
+        inkling,
         po_book,
         po_matching,
         tax_ids,
@@ -416,6 +420,11 @@ def _model_for(model_name: str, temperature: float) -> "gemini.Model":
     )
 
 
+def _extraction_model() -> str:
+    """EXTRACTION_MODEL, forgiving case and stray spaces ("Inkling ")."""
+    return os.getenv("EXTRACTION_MODEL", "gemini").strip().lower()
+
+
 @dataclass
 class _GCPConfig:
     """Mutable container for GCP configuration (lazy-initialized)."""
@@ -425,6 +434,8 @@ class _GCPConfig:
     GEMINI_FLASH_MODEL: str = "gemini-2.5-flash"
     GEMINI_PRO_MODEL: str = "gemini-2.5-pro"
     API_CALL_DELAY_SECONDS: float = 1.0
+    # "inkling" reads invoices with Inkling and gates the read; else Gemini Pro.
+    EXTRACTION_MODEL: str = field(default_factory=_extraction_model)
     initialized: bool = False
 
 
@@ -462,6 +473,7 @@ def _ensure_gcp_initialized():
     _gcp_config.API_CALL_DELAY_SECONDS = float(
         os.getenv("API_CALL_DELAY_SECONDS", "1.0")
     )
+    _gcp_config.EXTRACTION_MODEL = _extraction_model()
     if not _gcp_config.PROJECT_ID:
         print("Warning: PROJECT_ID not found in environment")
         print("Set it in .env file or export PROJECT_ID=your-gcp-project-id")
@@ -1628,8 +1640,17 @@ class ExtractorAgent(BaseAgent):
 
         if invoice_sources:
             source = invoice_sources[0]
+            # How step 1 read the text: the gate's scan-only rules need it.
+            source = {
+                "extraction_method": files_info.get(source.get("path"), {}).get(
+                    "extraction_method"
+                ),
+                **source,
+            }
             try:
-                invoice_data = self._extract_invoice(Path(source["full_path"]))
+                invoice_data = self._extract_invoice(
+                    Path(source["full_path"]), source
+                )
                 # Mechanical repairs before anything reads the extraction:
                 # look-alike Greek letters in identifiers, and charges the
                 # model repeated as line items (see extraction_cleanup.py);
@@ -1648,6 +1669,8 @@ class ExtractorAgent(BaseAgent):
                     invoice_data, Path(source["full_path"])
                 )
                 routing = confidence.routing_decision(invoice_data["_evidence"])
+                if not invoice_data.get("_gate", {}).get("passed", True):
+                    routing = "REVIEW"  # a read the gate doubts is never AUTO
                 invoice_data["_routing"] = routing
 
                 needs_review = invoice_data["_evidence"]["_summary"][
@@ -1668,6 +1691,23 @@ class ExtractorAgent(BaseAgent):
                 extraction_failed = True
                 extraction_error = str(e)
                 invoice_data = self._empty_invoice()
+                if _gcp_config.EXTRACTION_MODEL == "inkling":
+                    # Our failure after (or while) reading, not proof the file
+                    # is no tax invoice: a doubted gate sets it aside.
+                    invoice_data["_gate"] = {
+                        "model": inkling.MODEL,
+                        "passed": False,
+                        "failures": [
+                            {
+                                "code": "pipeline_error",
+                                "message": str(e)[:200],
+                                "certain": False,
+                            }
+                        ],
+                        "retried": False,
+                        "read_by": source.get("extraction_method") or "unknown",
+                        "cost_usd": 0.0,
+                    }
         else:
             extraction_failed = True
             extraction_error = "No invoice found"
@@ -1712,8 +1752,12 @@ class ExtractorAgent(BaseAgent):
         self.save_artifact(output_folder, "02_extraction.json", output)
         return output
 
-    def _extract_invoice(self, pdf_path: Path) -> dict:
+    def _extract_invoice(
+        self, pdf_path: Path, source: dict | None = None
+    ) -> dict:
         """Extract structured invoice data from PDF"""
+        if _gcp_config.EXTRACTION_MODEL == "inkling" and source is not None:
+            return self._extract_with_inkling(pdf_path, source)
         prompt = """Extract structured data from this invoice PDF.
 
 ONE INVOICE ONLY. This file may contain more than one invoice -- several
@@ -1835,6 +1879,55 @@ to find."""
         )
         return result.model_dump()
 
+    def _extract_with_inkling(self, pdf_path: Path, source: dict) -> dict:
+        """Inkling reads the invoice, the gate checks the read against the
+        text, and one neutral retry follows a failure that is not a stop (as
+        benchmark/experiments/hf_model.py). `_gate` records the verdict."""
+        text = source.get("content") or ""
+        read_by = source.get("extraction_method") or "unknown"
+        cost = 0.0
+
+        def read(note: str = ""):
+            nonlocal cost
+            try:
+                got, usage = inkling.extract(pdf_path, text, note)
+            except inkling.InklingReplyError as e:
+                return None, [
+                    extraction_gate.GateFailure(
+                        "unreadable_reply", str(e)[:200], False
+                    )
+                ]
+            metrics = _get_metrics()
+            metrics["llm_calls"] += 1
+            metrics["total_tokens"]["prompt"] += usage.get("tokens") or 0
+            metrics["total_cost_usd"] += usage.get("cost_usd") or 0.0
+            cost += usage.get("cost_usd") or 0.0
+            return got, extraction_gate.check(got, text, read_by)
+
+        got, fails = read()
+        retried = bool(fails) and not any(
+            f.code in extraction_gate.STOP_CODES for f in fails
+        )
+        if retried:
+            again, again_fails = read(extraction_gate.retry_note(fails))
+            if again is not None:
+                got, fails = again, again_fails
+            else:  # keep the usable first read, and say the retry was not
+                fails = fails + again_fails
+        invoice = got if got is not None else self._empty_invoice()
+        invoice["_gate"] = {
+            "model": inkling.MODEL,
+            "passed": not fails,
+            "failures": [
+                {"code": f.code, "message": f.message, "certain": f.certain}
+                for f in fails
+            ],
+            "retried": retried,
+            "read_by": read_by,
+            "cost_usd": round(cost, 6),
+        }
+        return invoice
+
     def _extract_waf(self, pdf_path: Path) -> dict:
         """Extract work authorization data from PDF"""
         prompt = """Extract work authorization data from this PDF.
@@ -1938,6 +2031,22 @@ class Phase1ValidatorAgent(BaseAgent):
 
         invoice = extraction.get("invoice", {})
         validations = []
+
+        # Step 1.0: what the extraction gate made of the Inkling read. Shown,
+        # never decisive here: _run_pipeline sets a doubted read aside.
+        gate = invoice.get("_gate")
+        if gate:
+            messages = [f["message"] for f in gate.get("failures") or []]
+            validations.append(
+                {
+                    "step": "1.0",
+                    "rule": "Extraction gate",
+                    "passed": gate.get("passed"),
+                    "informational": True,
+                    "evidence": "; ".join(messages)
+                    or "The read agrees with the document text",
+                }
+            )
 
         # Step 1.1: Extraction Success.
         #
@@ -3422,6 +3531,43 @@ def _money(value: Any) -> str:
     return f"{value:,.2f}"
 
 
+def _is_classification(entry: dict) -> bool:
+    """Is this step 1 outcome taken from classification, not from the read:
+    the document is no tax invoice (a 1.1 carrying the classifier's type), or
+    holds more than one invoice (1.5)? A 1.1 from extraction_failed is not."""
+    return entry.get("step") == "1.5" or (
+        entry.get("step") == "1.1" and entry.get("outcome") in NON_PAYABLE_TYPES
+    )
+
+
+def _suspect(extraction: dict) -> bool:
+    """Does the extraction gate doubt the Inkling read?"""
+    gate = (extraction.get("invoice") or {}).get("_gate") or {}
+    return any(not f.get("certain") for f in gate.get("failures") or [])
+
+
+def _set_aside_reject(extraction: dict, phase_result: dict) -> bool:
+    """Should this phase's REJECT go to a person instead of the vendor?
+
+    A rejection letter quotes the values we read. When the gate doubts the
+    Inkling read, or every failed step rests on something the gate cannot
+    check, the letter could blame the vendor for our own misreading. Gemini
+    reads carry no `_gate` and reject as they always have.
+    """
+    if not (extraction.get("invoice") or {}).get("_gate"):
+        return False
+    failed = [
+        v
+        for v in phase_result.get("validations") or []
+        if v.get("passed") is False and not v.get("informational")
+    ]
+    if failed and all(_is_classification(v) for v in failed):
+        return False
+    return _suspect(extraction) or (
+        bool(failed) and all(extraction_gate.is_uncheckable(v) for v in failed)
+    )
+
+
 def _handle_phase_rejection(
     output_folder: Path,
     source_folder: Path,
@@ -3547,19 +3693,22 @@ def _run_pipeline(
     extraction = extractor.run(source_folder, output_folder, classification)
 
     # Agent 3: Phase 1 Validation
+    set_aside = False
     report(3)
     phase1 = Phase1ValidatorAgent()
     phase1_result = phase1.run(output_folder, extraction)
 
     if phase1_result["decision"] == "REJECT":
-        return _handle_phase_rejection(
-            output_folder,
-            source_folder,
-            extraction,
-            phase1_result,
-            1,
-            start_time,
-        )
+        if not _set_aside_reject(extraction, phase1_result):
+            return _handle_phase_rejection(
+                output_folder,
+                source_folder,
+                extraction,
+                phase1_result,
+                1,
+                start_time,
+            )
+        set_aside = True  # keep its findings; a person decides
 
     # Agent 4: Phase 2 Validation
     report(4)
@@ -3567,14 +3716,16 @@ def _run_pipeline(
     phase2_result = phase2.run(output_folder, extraction, phase1_result)
 
     if phase2_result["decision"] == "REJECT":
-        return _handle_phase_rejection(
-            output_folder,
-            source_folder,
-            extraction,
-            phase2_result,
-            2,
-            start_time,
-        )
+        if not _set_aside_reject(extraction, phase2_result):
+            return _handle_phase_rejection(
+                output_folder,
+                source_folder,
+                extraction,
+                phase2_result,
+                2,
+                start_time,
+            )
+        set_aside = True  # keep its findings; a person decides
 
     # Agent 5: Phase 3 Validation
     report(5)
@@ -3582,19 +3733,26 @@ def _run_pipeline(
     phase3_result = phase3.run(output_folder, extraction, phase2_result)
 
     if phase3_result["decision"] == "REJECT":
-        return _handle_phase_rejection(
-            output_folder,
-            source_folder,
-            extraction,
-            phase3_result,
-            3,
-            start_time,
-        )
+        if not _set_aside_reject(extraction, phase3_result):
+            return _handle_phase_rejection(
+                output_folder,
+                source_folder,
+                extraction,
+                phase3_result,
+                3,
+                start_time,
+            )
+        set_aside = True  # keep its findings; a person decides
 
     # Agent 6: Phase 4 Validation
     report(6)
     phase4 = Phase4ValidatorAgent()
     phase4_result = phase4.run(output_folder, extraction, phase3_result)
+    decision = phase4_result["decision"]
+    if set_aside or (
+        decision == "REJECT" and _set_aside_reject(extraction, phase4_result)
+    ):
+        decision = "SET_ASIDE"
 
     # Agent 7: Transformer
     report(7)
@@ -3606,26 +3764,25 @@ def _run_pipeline(
     # Agent 8: Output Generator
     report(8)
     output_gen = OutputGeneratorAgent()
+    rejected = decision == "REJECT"
     output_gen.run(
         output_folder,
         extraction,
         transformer_result,
-        phase4_result["decision"],
-        phase4_result.get("rejection_template"),
-        phase4_result.get("rejection_reason"),
-        rejection_phase=4 if phase4_result["decision"] == "REJECT" else None,
+        decision,
+        phase4_result.get("rejection_template") if rejected else None,
+        phase4_result.get("rejection_reason") if rejected else None,
+        rejection_phase=4 if rejected else None,
     )
 
     # Agent 9: Audit Logger
     report(9)
     processing_time = time.time() - start_time
     audit = AuditLoggerAgent()
-    audit.run(
-        output_folder, source_folder, phase4_result["decision"], processing_time
-    )
+    audit.run(output_folder, source_folder, decision, processing_time)
 
     return {
-        "decision": phase4_result["decision"],
+        "decision": decision,
         "processing_time": processing_time,
         "output_folder": str(output_folder),
     }

@@ -21,8 +21,10 @@ Open and paused work is in [docs/PENDING.md](docs/PENDING.md).
    (`invoice_processing/api/ingest.py`).
 2. **Process.** The worker (`python -m invoice_processing.worker`) runs the
    pipeline in `shared_libraries/acting/general_invoice_agent.py`: classify,
-   extract (Gemini Pro reads the PDF), four validation phases, transform,
-   output, audit log.
+   extract (Gemini Pro reads the PDF; with `EXTRACTION_MODEL=inkling`,
+   Inkling reads it and a code gate checks the read, and a read the gate
+   doubts goes to review, never to an automatic rejection), four validation
+   phases, transform, output, audit log.
 3. **Correct.** Approved correction rules (the ALF engine,
    `invoice_processing/alf_stage.py`) apply exceptions the rules book does not
    cover. A reviewer who overrules a decision and records it as a policy
@@ -46,6 +48,10 @@ Open and paused work is in [docs/PENDING.md](docs/PENDING.md).
 - **Sign-in:** Firebase / Identity Platform (Google), Microsoft Entra via OIDC.
 - **Models in production:** `gemini-3.5-flash` and `gemini-3.1-pro-preview`
   (`GEMINI_FLASH_MODEL`, `GEMINI_PRO_MODEL`; the code defaults to 2.5).
+  Optional extractor: `thinkingmachines/Inkling-2-Mini` over the Hugging Face
+  router, switched on by `EXTRACTION_MODEL=inkling` (default `gemini`; needs
+  `HF_TOKEN`; `INKLING_MODEL` overrides the model). Work authorizations are
+  still read by Gemini Pro. Not switched on in production yet.
 
 ## Repository layout
 
