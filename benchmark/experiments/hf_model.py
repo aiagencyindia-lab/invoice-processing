@@ -60,9 +60,22 @@ def _bad(kind: str, got, want) -> bool:
     return m is False or (m is None and want not in (None, ""))
 
 
+# The generator drops the HSN/SAC column for these variants
+# (gen_render.render_invoice_pdf: show_hsn = show_gstin and show_tax), but the
+# record keeps each line's code. Nothing is printed, so null is right.
+NO_HSN_COLUMN = {
+    "NO_TAX_BREAKUP",
+    "BILL_OF_SUPPLY",
+    "TITLE_INVOICE_NO_TAX_FIELDS",
+    "MISSING_GSTIN",
+}
+
+
 def score(got: dict, rec: dict) -> list[dict]:
     """Every scored field that is wrong, with what was read and what is printed."""
     sub = dict(rec["as_submitted"])
+    if sub.get("tax_compliance_variant") in NO_HSN_COLUMN:
+        sub["lines"] = [ln | {"hsn_sac": None} for ln in sub.get("lines") or []]
     sub["_total_before_tax"] = str(
         (normalize.amount(sub.get("taxable_amount")) or 0)
         + (normalize.amount(sub.get("other_charges_total")) or 0)
@@ -218,12 +231,23 @@ def main(argv=None) -> int:
             r = json.loads(line)
             if "error" not in r:
                 done[r["invoice_id"]] = r
-    if args.rescore:  # same stored reads, current scoring rules
-        for r in done.values():
-            r["wrong"] = (
-                score(r["got"], gt[r["invoice_id"]]) if r["got"] else []
-            )
+    if args.rescore:  # same stored reads, current gate and scoring rules
+        # ponytail: re-gates the stored final read only (no retry offline).
+        cache = Path("benchmark/runs/texts.json")  # Vision text is not free
+        texts = json.loads(cache.read_text()) if cache.exists() else {}
+        for i, r in done.items():
+            rec = gt[i]
+            if r["got"]:
+                if i not in texts:
+                    texts[i] = invoice_text(
+                        dataset.DATASET / rec["document_file"]
+                    )[0]
+                fails = extraction_gate.check(r["got"], texts[i], r["source"])
+                r["gate_pass"] = not fails
+                r["codes"] = sorted({f.code for f in fails})
+            r["wrong"] = score(r["got"], rec) if r["got"] else []
             r["unsafe"] = r["gate_pass"] and bool(r["wrong"])
+        cache.write_text(json.dumps(texts))
     todo = [] if args.rescore else [i for i in ids if i not in done]
     ex = ThreadPoolExecutor(args.workers)
     futs = {ex.submit(run_one, gt[i]): i for i in todo}

@@ -297,6 +297,11 @@ BROKEN = [
         "line_rate_missing",
     ),
     (
+        "hsn_missing",
+        {"line_items": lines_with(1, hsn_sac=None)},
+        "hsn_missing",
+    ),
+    (
         "rate_wrong",
         {
             "line_items": [
@@ -340,6 +345,17 @@ def test_broken_field_is_caught(over, code):
     fs = check(valid_invoice(**over), TEXT, "pdfplumber")
     assert code in [f.code for f in fs]
     assert all(not f.certain for f in fs if f.code != "gstin_checksum")
+
+
+def test_hsn_null_passes_without_an_hsn_label():
+    """No HSN/SAC column or label printed: a null hsn_sac is what is printed."""
+    got = valid_invoice(
+        line_items=[
+            ln | {"hsn_sac": None} for ln in valid_invoice()["line_items"]
+        ]
+    )
+    text = text_for(got).replace(" HSN ", " ").replace(" None ", " ")
+    assert "hsn_missing" not in codes(got, text)
 
 
 def test_place_split_uses_printed_place():

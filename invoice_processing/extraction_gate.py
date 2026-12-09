@@ -736,13 +736,22 @@ def _audit_rules(
             )
 
     # R10: line rates (a) present when the invoice prints rates, (b) giving
-    # the tax charged.
-    if "%" in text or re.search(r"\b(HSN|SAC)\b", upper):
+    # the tax charged. (c) hsn_sac present when the invoice prints an HSN/SAC
+    # label: a null there hides a printed code.
+    hsn_label = re.search(r"\b(HSN|SAC)\b", upper)
+    if "%" in text or hsn_label:
         for i, ln in enumerate(lines, 1):
             if _amt(ln, "amount_ex_tax") and ln.get("tax_rate") is None:
                 fail(
                     "line_rate_missing",
                     f"line {i} tax_rate is empty: copy the rate as printed",
+                )
+    if hsn_label:
+        for i, ln in enumerate(lines, 1):
+            if not str(ln.get("hsn_sac") or "").strip():
+                fail(
+                    "hsn_missing",
+                    f"line {i} hsn_sac is empty: copy the HSN/SAC code as printed",
                 )
     expected = _expected_tax(got, dedup, charges)
     if expected is not None:
