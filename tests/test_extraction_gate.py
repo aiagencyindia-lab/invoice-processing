@@ -605,6 +605,49 @@ def test_real_layout_cut_name_fails(over):
     assert "name_not_printed" in codes(valid_invoice(**over), REAL_TEXT)
 
 
+# The title before the vendor name on its line (benchmark MFG-INV-049,
+# TECH-INV-016), and the name nowhere else with both edges.
+@pytest.mark.parametrize("title", ["Tax Invoice", "Tax Invoice / Bill"])
+def test_title_before_the_vendor_name(title):
+    text = REAL_TEXT.replace(
+        "Acme Industries Pvt Ltd TAX INVOICE",
+        f"{title} Acme Industries Pvt Ltd",
+    )
+    assert text != REAL_TEXT
+    assert codes(valid_invoice(), text) == []
+    for cut in ("Industries Pvt Ltd", "Acme Industries", "Acme"):
+        assert "name_not_printed" in codes(valid_invoice(vendor_name=cut), text)
+
+
+# Ruling 15: one printing must have both edges. A short form printed again
+# with a line end or punctuation after it does not make the name whole.
+@pytest.mark.parametrize(
+    "old,new,over",
+    [
+        (
+            "For Acme Industries Pvt Ltd",
+            "For Acme Industries\nPvt Ltd",
+            {"vendor_name": "Acme Industries"},
+        ),
+        (
+            "Authorised Signatory",
+            "Thank you for your business with Acme Industries.",
+            {"vendor_name": "Acme Industries"},
+        ),
+        (
+            "Authorised Signatory",
+            "Deliver to Beta Traders, Surat",
+            {"customer_name": "Beta Traders"},
+        ),
+    ],
+)
+def test_short_name_printed_again_elsewhere_fails(old, new, over):
+    text = REAL_TEXT.replace(old, new)
+    assert text != REAL_TEXT
+    assert "name_not_printed" in codes(valid_invoice(**over), text)
+    assert codes(valid_invoice(), text) == []
+
+
 def test_real_layout_swapped_parties_fail():
     got = valid_invoice(
         vendor_name="Beta Traders LLP", customer_name="Acme Industries Pvt Ltd"
@@ -645,6 +688,11 @@ def test_line_order_with_a_repeated_description():
     )
     assert "line_order" in codes(
         valid_invoice(line_items=[lines[1], lines[0], lines[0]]), text
+    )
+    # The k-th line with a description sits at its k-th printing: the second
+    # "Widget assembly" is printed after the gadget, not before it.
+    assert "line_order" in codes(
+        valid_invoice(line_items=[lines[0], lines[0], lines[1]]), text
     )
 
 

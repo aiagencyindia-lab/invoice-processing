@@ -182,37 +182,60 @@ def _edge(gap: str, neighbour: str) -> bool:
     )
 
 
+# After a name: the next word says the name was cut ("Acme Industries" of
+# "Acme Industries Pvt Ltd"), on the same line or the next.
+_LEGAL_FORM_NEXT = re.compile(
+    r"[ \t]*\n?[ \t]*(?:PVT|PRIVATE|LTD|LIMITED|LLP|INC|CO|CORPORATION)\.?"
+    r"(?![A-Za-z0-9-])",
+    re.I,
+)
+# The document title, sharing a text line with a name: after the name and
+# one space, to the end of the line ("Acme Pvt Ltd TAX INVOICE"), or from the
+# start of the line, before one space and the name ("Tax Invoice / Bill Acme
+# Pvt Ltd").
+_TITLE = r"(?:(?:TAX |GST )?INVOICE(?: / BILL)?|BILL OF SUPPLY)"
+_TITLE_NEXT = re.compile(rf" {_TITLE}[ \t]*(?:\n|$)", re.I)
+_TITLE_BEFORE = re.compile(rf"(?:^|\n)[ \t]*{_TITLE} $", re.I)
+
+
 def _name_spans(
     value, text: str, folded, labels: tuple[str, ...] = ()
 ) -> list[tuple[int, int]]:
-    """Raw-text spans where `value` is printed, if it is a whole name.
+    """Raw-text spans where `value` is printed whole, as a name.
 
-    A PDF's text layer joins table columns with one space ("Acme Pvt Ltd TAX
-    INVOICE", or the same name under Bill To and Ship To on one line), so one
-    printing alone cannot show where a name ends. The name is whole when some
-    printing of it starts at an edge and some printing of it ends at an edge
-    (`_edge`, or one of `labels` as the word before it). A brand name that is
-    the start of the legal name never ends at an edge, and a name cut at the
-    front never starts at one, so both still fail."""
+    One printing must have both edges. A PDF's text layer joins columns with
+    one space, so beside `_edge` it may start after one of `labels` or after
+    the document title, and end before the document title or before a whole
+    repeat of itself (Bill To and Ship To on one line). No spans at all when any printing is followed by a legal-form word:
+    the value is then a name cut short."""
     ftxt, pos = folded
     want, _ = _fold(str(value))
-    spans, starts, ends = [], False, False
-    k = ftxt.find(want) if want else -1
+    found, k = [], ftxt.find(want) if want else -1
     while k >= 0:
         s, e = pos[k], pos[k + len(want) - 1] + 1
-        before, after = text[:s], text[e:]
-        lb, ra = before.rstrip(" \t"), after.lstrip(" \t")
-        if before.endswith("@"):  # an email domain is not a printed name
-            k = ftxt.find(want, k + 1)
-            continue
-        word = lb.rsplit(None, 1)[-1:]
-        starts |= _edge(before[len(lb) :], lb[-1:]) or (
-            bool(word) and word[0].upper() in labels
-        )
-        ends |= _edge(after[: len(after) - len(ra)], ra[:1])
-        spans.append((s, e))
+        if not text[:s].endswith("@"):  # an email domain is not a name
+            found.append((s, e))
         k = ftxt.find(want, k + 1)
-    return spans if starts and ends else []
+    spans, ends = [], set()  # ends: starts of printings that end whole
+    for s, e in reversed(found):
+        before, after = text[:s], text[e:]
+        if _LEGAL_FORM_NEXT.match(after):
+            return []
+        lb, ra = before.rstrip(" \t"), after.lstrip(" \t")
+        if (
+            _edge(after[: len(after) - len(ra)], ra[:1])
+            or _TITLE_NEXT.match(after)
+            or (after[:1] == " " and e + 1 in ends)
+        ):
+            ends.add(s)
+            word = lb.rsplit(None, 1)[-1:]
+            if (
+                _edge(before[len(lb) :], lb[-1:])
+                or (bool(word) and word[0].upper() in labels)
+                or _TITLE_BEFORE.search(before[-40:])
+            ):
+                spans.append((s, e))
+    return spans[::-1]
 
 
 def _number_re(value, digits: bool = False) -> str | None:
@@ -809,17 +832,21 @@ def _audit_rules(
             "vendor_name, vendor_tax_id, customer_name and customer_tax_id: copy each party's name and GSTIN from its own block",
         )
 
-    # R15: lines in printed order (2.2 compares only the first).
-    starts = [
-        folded[0].find(_fold(str(ln["description"]))[0])
-        for ln in lines
-        if ln.get("description")
-    ]
-    # One position per distinct description: a description printed on
-    # several lines is found at its first printing each time.
-    starts = list(dict.fromkeys(s for s in starts if s >= 0))
-    if starts != sorted(starts):
-        fail("line_order", "line_items: list the lines in the order printed")
+    # R15: lines in printed order (2.2 compares only the first). Each line's
+    # description must be printed after the line before it. A description
+    # that is printed, but only earlier, is out of order; one not found in
+    # one piece (a wrapped cell) is skipped.
+    at = 0
+    for ln in lines:
+        want = _fold(str(ln.get("description") or ""))[0]
+        if not want or folded[0].find(want) < 0:
+            continue
+        at = folded[0].find(want, at) + 1
+        if not at:
+            fail(
+                "line_order", "line_items: list the lines in the order printed"
+            )
+            break
 
 
 def retry_note(failures: list[GateFailure]) -> str:
