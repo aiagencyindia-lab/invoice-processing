@@ -38,7 +38,7 @@ import sys
 import time
 import traceback
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -420,6 +420,11 @@ def _model_for(model_name: str, temperature: float) -> "gemini.Model":
     )
 
 
+def _extraction_model() -> str:
+    """EXTRACTION_MODEL, forgiving case and stray spaces ("Inkling ")."""
+    return os.getenv("EXTRACTION_MODEL", "gemini").strip().lower()
+
+
 @dataclass
 class _GCPConfig:
     """Mutable container for GCP configuration (lazy-initialized)."""
@@ -430,7 +435,7 @@ class _GCPConfig:
     GEMINI_PRO_MODEL: str = "gemini-2.5-pro"
     API_CALL_DELAY_SECONDS: float = 1.0
     # "inkling" reads invoices with Inkling and gates the read; else Gemini Pro.
-    EXTRACTION_MODEL: str = os.getenv("EXTRACTION_MODEL", "gemini").lower()
+    EXTRACTION_MODEL: str = field(default_factory=_extraction_model)
     initialized: bool = False
 
 
@@ -468,9 +473,7 @@ def _ensure_gcp_initialized():
     _gcp_config.API_CALL_DELAY_SECONDS = float(
         os.getenv("API_CALL_DELAY_SECONDS", "1.0")
     )
-    _gcp_config.EXTRACTION_MODEL = os.getenv(
-        "EXTRACTION_MODEL", "gemini"
-    ).lower()
+    _gcp_config.EXTRACTION_MODEL = _extraction_model()
     if not _gcp_config.PROJECT_ID:
         print("Warning: PROJECT_ID not found in environment")
         print("Set it in .env file or export PROJECT_ID=your-gcp-project-id")
@@ -1688,6 +1691,23 @@ class ExtractorAgent(BaseAgent):
                 extraction_failed = True
                 extraction_error = str(e)
                 invoice_data = self._empty_invoice()
+                if _gcp_config.EXTRACTION_MODEL == "inkling":
+                    # Our failure after (or while) reading, not proof the file
+                    # is no tax invoice: a doubted gate sets it aside.
+                    invoice_data["_gate"] = {
+                        "model": inkling.MODEL,
+                        "passed": False,
+                        "failures": [
+                            {
+                                "code": "pipeline_error",
+                                "message": str(e)[:200],
+                                "certain": False,
+                            }
+                        ],
+                        "retried": False,
+                        "read_by": source.get("extraction_method") or "unknown",
+                        "cost_usd": 0.0,
+                    }
         else:
             extraction_failed = True
             extraction_error = "No invoice found"
@@ -3511,9 +3531,13 @@ def _money(value: Any) -> str:
     return f"{value:,.2f}"
 
 
-# Step 1 outcomes taken from classification, not from the read: whether the
-# document is a tax invoice (1.1) and how many invoices it holds (1.5).
-CLASSIFICATION_STEPS = frozenset({"1.1", "1.5"})
+def _is_classification(entry: dict) -> bool:
+    """Is this step 1 outcome taken from classification, not from the read:
+    the document is no tax invoice (a 1.1 carrying the classifier's type), or
+    holds more than one invoice (1.5)? A 1.1 from extraction_failed is not."""
+    return entry.get("step") == "1.5" or (
+        entry.get("step") == "1.1" and entry.get("outcome") in NON_PAYABLE_TYPES
+    )
 
 
 def _suspect(extraction: dict) -> bool:
@@ -3537,7 +3561,7 @@ def _set_aside_reject(extraction: dict, phase_result: dict) -> bool:
         for v in phase_result.get("validations") or []
         if v.get("passed") is False and not v.get("informational")
     ]
-    if failed and all(v.get("step") in CLASSIFICATION_STEPS for v in failed):
+    if failed and all(_is_classification(v) for v in failed):
         return False
     return _suspect(extraction) or (
         bool(failed) and all(extraction_gate.is_uncheckable(v) for v in failed)

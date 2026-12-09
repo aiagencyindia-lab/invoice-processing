@@ -216,3 +216,52 @@ def test_a_line_missing_optional_keys_runs_through_cleanup(monkeypatch, run):
     assert out["extraction_failed"] is False
     assert out["invoice"]["line_items"][0] == {"description": "Widget"}
     assert gia._itemized(out["invoice"])[0] is False
+
+
+@pytest.mark.parametrize("where", ["gate", "cleanup", "evidence"])
+def test_a_crash_after_the_reply_is_suspect_not_a_bad_document(
+    monkeypatch, run, where
+):
+    """A bug of ours after Inkling replied must not read as "not a valid Tax
+    Invoice": the placeholder carries a doubted gate, so it is set aside."""
+
+    def boom(*a, **k):
+        raise RuntimeError("our bug")
+
+    _replies(monkeypatch, _read())
+    if where == "gate":
+        monkeypatch.setattr(extraction_gate, "check", boom)
+    else:
+        _gate(monkeypatch, [])
+        target = (
+            (gia, "clean_extraction")
+            if where == "cleanup"
+            else (
+                confidence,
+                "build_evidence",
+            )
+        )
+        monkeypatch.setattr(*target, boom)
+    out = run()
+    assert out["extraction_failed"] is True
+    fails = out["invoice"]["_gate"]["failures"]
+    assert [f["code"] for f in fails] == ["pipeline_error"]
+    assert fails[0]["certain"] is False
+
+
+def test_gemini_crash_carries_no_gate(monkeypatch, tmp_path):
+    monkeypatch.setattr(gia._gcp_config, "EXTRACTION_MODEL", "gemini")
+
+    def boom(*a, **k):
+        raise RuntimeError("bad pdf")
+
+    monkeypatch.setattr(gia, "call_gemini_with_pdf", boom)
+    out = gia.ExtractorAgent().run(tmp_path, tmp_path, _classification())
+    assert out["extraction_failed"] is True
+    assert "_gate" not in out["invoice"]
+
+
+def test_extraction_model_setting_ignores_case_and_spaces(monkeypatch):
+    monkeypatch.setenv("EXTRACTION_MODEL", " Inkling \n")
+    assert gia._GCPConfig().EXTRACTION_MODEL == "inkling"
+    assert gia._extraction_model() == "inkling"  # as _ensure_gcp_initialized

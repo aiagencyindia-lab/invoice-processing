@@ -300,3 +300,66 @@ def test_gate_finding_visible(run, tmp_path):
     assert found[0]["passed"] is False
     assert found[0]["informational"] is True
     assert "total 1180 is not printed" in found[0]["evidence"]
+
+
+PIPELINE_ERROR = {
+    **SUSPECT,
+    "failures": [
+        {"code": "pipeline_error", "message": "our bug", "certain": False}
+    ],
+}
+
+
+def test_crash_after_inkling_reply_sets_aside(run, tmp_path):
+    """A failed 1.1 from extraction_failed is not classification: on an
+    Inkling read it rests on our own crash, so it goes to a person."""
+    result, ran = run(
+        {**INVOICE, "_gate": PIPELINE_ERROR},
+        extraction_extra={"extraction_failed": True},
+        real_phase1=True,
+    )
+    phase1 = json.loads((tmp_path / "03_phase1_validation.json").read_text())
+    failed = [
+        v["step"]
+        for v in phase1["validations"]
+        if v["passed"] is False and not v.get("informational")
+    ]
+    assert failed == ["1.1"]  # only the extraction step fails
+    assert result["decision"] == "SET_ASIDE"
+    assert ran == ALL
+    assert _decision(tmp_path)["rejection_template"] is None
+
+
+def test_gemini_extraction_failure_rejects_as_today(run, tmp_path):
+    result, ran = run(
+        dict(INVOICE),
+        extraction_extra={"extraction_failed": True},
+        real_phase1=True,
+    )
+    assert result == {"decision": "REJECT", "phase": 1}
+    assert ran == ["phase1"]
+    assert (
+        _decision(tmp_path)["rejection_template"]
+        == "Document is not a valid Tax Invoice"
+    )
+
+
+def test_partial_gstin_read_never_rejects(run, tmp_path):
+    """C1 end to end: the gate's gstin_partial is a doubt, so the 3.2 reject
+    a truncated GSTIN would cause is set aside."""
+    gate = {
+        **SUSPECT,
+        "read_by": "pdfplumber",
+        "failures": [
+            {
+                "code": "gstin_partial",
+                "message": "vendor_tax_id: copy the whole GSTIN",
+                "certain": False,
+            }
+        ],
+    }
+    result, _ = run(
+        {**INVOICE, "_gate": gate}, {3: [_failing("3.2", "matched")]}
+    )
+    assert result["decision"] == "SET_ASIDE"
+    assert _decision(tmp_path)["rejection_template"] is None
