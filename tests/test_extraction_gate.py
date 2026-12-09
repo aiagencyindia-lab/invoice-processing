@@ -358,6 +358,23 @@ def test_hsn_null_passes_without_an_hsn_label():
     assert "hsn_missing" not in codes(got, text)
 
 
+@pytest.mark.parametrize(
+    "extra,read_by,ok",
+    [
+        ("GRAND TOTAL\n*4,130.60", "vision", True),  # OCR of a printed ₹
+        ("GRAND TOTAL\n*4,130.60", "pdfplumber", False),  # text layer: no ₹
+        ("GRAND TOTAL\n*4,130.60\n$ 4,130.60", "vision", False),
+        ("GRAND TOTAL\n*4,130.60 USD", "vision", False),
+        ("GRAND TOTAL\n4,130.60", "vision", False),  # nothing printed
+    ],
+)
+def test_inr_on_a_scan_reads_star_as_rupee(extra, read_by, ok):
+    text = TEXT.replace("Total INR", "Total") + extra
+    assert (
+        "currency_printed" not in codes(valid_invoice(), text, read_by)
+    ) is ok
+
+
 def test_place_split_uses_printed_place():
     text = TEXT.replace("27-Maharashtra", "29-Karnataka")
     got = valid_invoice(place_of_supply="29-Karnataka")

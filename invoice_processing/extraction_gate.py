@@ -544,12 +544,17 @@ def check(got: dict, text: str, read_by: str) -> list[GateFailure]:
                 False,
             )
         )
-    _audit_rules(got, text, ft, lines, out)
+    _audit_rules(got, text, ft, lines, out, read_by)
     return out
 
 
 def _audit_rules(
-    got: dict, text: str, ft: str, lines: list, out: list[GateFailure]
+    got: dict,
+    text: str,
+    ft: str,
+    lines: list,
+    out: list[GateFailure],
+    read_by: str = "pdfplumber",
 ) -> None:
     """A check for every field a rejecting step reads (R1..R15 of
     docs/superpowers/specs/2026-12-08-inkling-field-audit.md). All suspect."""
@@ -796,6 +801,15 @@ def _audit_rules(
     if cur:
         if cur == "INR":
             seen = "₹" in text or re.search(r"\b(INR|Rs)\b", text, re.I)
+            # Vision reads a printed ₹ as "*" ("*51,678.00"). Only on OCR
+            # text, and only when no other currency is printed: a foreign
+            # invoice prints a code or a sign ($ € £ ¥) that OCR does read.
+            seen = seen or (
+                read_by == "vision"
+                and re.search(r"\*\d", text)
+                and not any(sign in text for sign in _CURRENCY_SIGNS.values())
+                and not re.search(rf"\b({'|'.join(_CURRENCY_SIGNS)})\b", upper)
+            )
         else:
             sign = _CURRENCY_SIGNS.get(cur)
             seen = (sign and sign in text) or re.search(
