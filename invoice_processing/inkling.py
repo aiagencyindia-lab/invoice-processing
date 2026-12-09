@@ -86,12 +86,6 @@ on the invoice):
 - Never correct the invoice. If its GSTIN looks invalid or its numbers do not
   add up, report exactly what is printed: catching those errors is the point."""
 
-_RETRY_HEAD = (
-    "\n\nA previous reading of this invoice may have copied something wrongly. "
-    "Re-read these spots and copy exactly what is printed. If the invoice "
-    "itself prints it that way, keep it: do not correct the invoice.\n"
-)
-
 _PDFIUM = threading.Lock()  # pdfium is not thread-safe: it aborts the process
 
 
@@ -182,7 +176,7 @@ def extract(pdf: Path, text: str, note: str = "") -> tuple[dict, dict]:
     token = os.environ.get("HF_TOKEN")
     if not token:
         raise LlmUnavailable("HF_TOKEN is not set")
-    prompt = PROMPT + (_RETRY_HEAD + note if note else "")
+    prompt = PROMPT + note  # retry_note carries its own head and separator
     content = [
         {"type": "text", "text": prompt + "\n\nINVOICE TEXT:\n" + text}
     ] + [

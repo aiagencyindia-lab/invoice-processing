@@ -50,6 +50,12 @@ def invoice_text(pdf: Path) -> tuple[str, int]:
     return text, text.count("## Page ")
 
 
+def _bad(kind: str, got, want) -> bool:
+    """Wrong, or unreadable (match is None) where something is printed."""
+    m = _match(kind, got, want)
+    return m is False or (m is None and want not in (None, ""))
+
+
 def score(got: dict, rec: dict) -> list[dict]:
     """Every scored field that is wrong, with what was read and what is printed."""
     sub = dict(rec["as_submitted"])
@@ -61,7 +67,7 @@ def score(got: dict, rec: dict) -> list[dict]:
     for app, gt, kind in HEADER_FIELDS + TOTAL_FIELDS:
         v = got.get(app)
         v = None if v is None else str(v)
-        if _match(kind, v, sub.get(gt)) is False:
+        if _bad(kind, v, sub.get(gt)):
             wrong.append({"field": app, "got": v, "expected": sub.get(gt)})
     gl, wl = got.get("line_items") or [], sub.get("lines") or []
     if len(gl) != len(wl):  # as score.extraction_metrics: count, then zip
@@ -70,7 +76,7 @@ def score(got: dict, rec: dict) -> list[dict]:
         )
     for i, (g, w) in enumerate(zip(gl, wl, strict=False), 1):
         for app, gt, kind in LINE_FIELDS:
-            if _match(kind, g.get(app), w.get(gt)) is False:
+            if _bad(kind, g.get(app), w.get(gt)):
                 wrong.append(
                     {
                         "field": f"line{i}.{app}",
@@ -101,8 +107,8 @@ def run_one(rec: dict) -> dict:
         read_by = "vision" if vision_pages else "pdfplumber"
         got, usage, fails = _read(pdf, text, read_by)
         cost += usage.get("cost_usd") or 0
-        retried = bool(fails) and any(
-            f.code not in extraction_gate.STOP_CODES for f in fails
+        retried = bool(fails) and not any(
+            f.code in extraction_gate.STOP_CODES for f in fails
         )
         if retried:
             got, usage, fails = _read(
@@ -155,7 +161,12 @@ def report(model: str, results: list[dict]) -> str:
     for r in unsafe:
         L.append(f"- {r['invoice_id']} (faults {r['faults']}):")
         L += [
-            f"  - {w['field']}: got {w['got']!r}, expected {w['expected']!r}"
+            f"  - {w['field']}: "
+            + (
+                f"missing (got {w['got']!r}), expected {w['expected']!r}"
+                if w["got"] in (None, "")
+                else f"got {w['got']!r}, expected {w['expected']!r}"
+            )
             for w in r["wrong"]
         ]
     if not unsafe:

@@ -8,6 +8,7 @@ import pypdfium2
 import pytest
 
 from invoice_processing import inkling
+from invoice_processing.extraction_gate import GateFailure, retry_note
 from invoice_processing.inkling import MODEL, InklingReplyError, extract
 from invoice_processing.llm_guard import LlmUnavailable
 
@@ -143,11 +144,21 @@ def test_usage_defaults_when_router_omits_it():
 def test_note_reaches_the_prompt_and_prompt_forbids_correcting():
     seen = []
     with mocked_router(seen=seen):
-        extract(PDF, "the text", note="- total 5 not printed")
+        extract(
+            PDF,
+            "the text",
+            note=retry_note(
+                [GateFailure("total_parts", "total 5 not printed", False)]
+            ),
+        )
     sent = seen[0]["messages"][0]["content"][0]["text"]
+    head = "may have copied something wrongly"
     assert (
         "- total 5 not printed" in sent and "do not correct the invoice" in sent
     )
+    assert sent.count(head) == 1
+    # the base prompt itself says "do not add up"; only the note must not
+    assert "add up" not in sent.replace(inkling.PROMPT, "")
     assert "Never correct the invoice" in sent and "the text" in sent
 
 
