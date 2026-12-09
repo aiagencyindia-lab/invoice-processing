@@ -408,7 +408,8 @@ Wave 0 plan: `docs/superpowers/plans/2026-10-14-v2-wave0-foundation.md`.
   - [ ] Hugging Face (router) and Thinking Machines become sub-processors of invoice data: list them in the privacy notice / DPA and tell tenants before switching on.
   - [x] A certain GSTIN-checksum failure needs a GSTIN-shaped value printed whole (a 15-digit Ack No read as the tax id is a doubt, not a rejection) (2026-12-09).
   - [x] A crash on the Inkling path shows tenants a fixed message, not the raw exception; the details go to the server log (2026-12-09).
-  - [ ] Measure Inkling latency per read: the 120 s request / 150 s call limits are guesses, and the whole job (Vision, Flash, WAF read, Inkling) is not bounded under the 600 s queue lease.
+  - [x] Measured Inkling latency (2026-12-09, 60 invoices, 4 at a time, 82 requests, all HTTP 200): per request median 19 s, p90 42 s, max 65 s (1 page median 17 s, 3-4 pages ~30 s); per invoice with the gate retry median 24 s, p90 69 s, max 92 s; 22/60 retried. Nothing near the 120 s request / 150 s call limits. Older benchmark runs (2,016 reads, router 5xx and backoff included) had 8 single reads over 120 s, about 0.6%: under the limits those now count as an outage and the job is redelivered.
+  - [ ] The whole job (Vision, Flash, WAF read, Inkling) is still not bounded under the 600 s queue lease; Inkling's part is at most 300 s, typically ~25 s.
   - [ ] Teach `benchmark/harness/score.py` the SET_ASIDE decision: it counts it as "no decision" and marks the run INVALID.
 
 ## Done
