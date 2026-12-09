@@ -133,11 +133,12 @@ def printed(value, flat_text: str, amount: bool) -> bool:
 
 
 def _whole_gstin(value, ft: str) -> bool:
-    """Is `value` a 15-character GSTIN-shaped token that the text prints whole,
-    not as part of a longer run of letters and digits?"""
+    """Is `value` GSTIN-shaped (GSTIN_SHAPE, so not any 15-character token such
+    as an e-invoice Ack No) and printed whole, not inside a longer run of
+    letters and digits?"""
     v = str(value).strip().upper()
     return bool(
-        re.fullmatch(r"[0-9A-Z]{15}", v)
+        re.fullmatch(GSTIN_SHAPE, v)
         and re.search(rf"(?<![A-Z0-9]){re.escape(v)}(?![A-Z0-9])", ft)
     )
 

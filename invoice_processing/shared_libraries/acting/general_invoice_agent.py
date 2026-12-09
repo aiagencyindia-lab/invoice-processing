@@ -1693,14 +1693,17 @@ class ExtractorAgent(BaseAgent):
                 invoice_data = self._empty_invoice()
                 if _gcp_config.EXTRACTION_MODEL == "inkling":
                     # Our failure after (or while) reading, not proof the file
-                    # is no tax invoice: a doubted gate sets it aside.
+                    # is no tax invoice: a doubted gate sets it aside. The
+                    # finding is tenant-visible, so the details go to the log.
+                    logger.exception("Inkling extraction path failed")
                     invoice_data["_gate"] = {
                         "model": inkling.MODEL,
                         "passed": False,
                         "failures": [
                             {
                                 "code": "pipeline_error",
-                                "message": str(e)[:200],
+                                "message": "Reading this invoice failed on "
+                                "our side; review it by hand.",
                                 "certain": False,
                             }
                         ],

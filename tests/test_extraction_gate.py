@@ -157,6 +157,16 @@ def test_bad_gstin_inside_a_longer_token_is_not_certain():
     assert fs and all(not f.certain for f in fs)
 
 
+def test_non_gstin_token_printed_whole_is_not_certain():
+    """A 15-character token that is no GSTIN (an e-invoice Ack No) read as the
+    tax id is our misread: never a certain stop, so never a rejection."""
+    ack = "112410123456789"
+    text = TEXT + f"\nAck No: {ack}\n"
+    fs = check(valid_invoice(vendor_tax_id=ack), text, "pdfplumber")
+    assert fs and all(not f.certain for f in fs)
+    assert not any(f.code in STOP_CODES for f in fs)
+
+
 def test_ocr_bad_gstin_is_suspect():
     got = valid_invoice(vendor_tax_id=BAD_GSTIN)
     for read_by in ("vision", "gemini"):
