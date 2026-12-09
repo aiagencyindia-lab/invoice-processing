@@ -21,9 +21,11 @@ from pathlib import Path
 
 import httpx
 
-from benchmark.experiments.hf_model import _flat, invoice_text, printed
+from benchmark.experiments.hf_model import invoice_text
 from benchmark.harness import dataset, normalize
 from invoice_processing import decisions
+from invoice_processing.extraction_gate import flat as _flat
+from invoice_processing.extraction_gate import printed
 
 IDENTS = (
     "invoice_number",

@@ -233,7 +233,8 @@ def main(argv=None) -> int:
                 done[r["invoice_id"]] = r
     if args.rescore:  # same stored reads, current gate and scoring rules
         # ponytail: re-gates the stored final read only (no retry offline).
-        cache = Path("benchmark/runs/texts.json")  # Vision text is not free
+        # Vision text is not free; anchored here, not to the working directory.
+        cache = Path(__file__).resolve().parents[1] / "runs" / "texts.json"
         texts = json.loads(cache.read_text()) if cache.exists() else {}
         for i, r in done.items():
             rec = gt[i]
