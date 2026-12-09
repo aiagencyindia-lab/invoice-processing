@@ -29,6 +29,7 @@ from pydantic import ValidationError
 from invoice_processing.llm_guard import LlmUnavailable
 
 URL = "https://router.huggingface.co/v1/chat/completions"
+# Chosen in docs/superpowers/specs/2026-12-08-inkling-results.md.
 MODEL = os.environ.get("INKLING_MODEL", "thinkingmachines/Inkling-2-Mini")
 SCALE = 3.0
 DEADLINE_S = 240
@@ -45,7 +46,10 @@ class InklingReplyError(ValueError):
 PROMPT = """You are reading an Indian GST tax invoice. Its pages are attached
 as images, and its text (from the PDF's own text layer, or OCR for a scan)
 follows below. Copy identifiers and amounts from that text where it has them:
-it is exact, the images are not.
+a PDF's own text layer is exact, the images are not. OCR of a scan can confuse
+look-alike characters (1 and I, 0 and O, 5 and S, 8 and B, 2 and Z); there, where
+the image and the text differ on a character of an identifier (a GSTIN, an
+invoice or PO number), copy the character the image shows.
 Return ONLY one JSON object, no prose, with these keys (null for anything not
 on the invoice):
   invoice_number, invoice_date, due_date, po_number,
@@ -67,11 +71,16 @@ on the invoice):
   GSTINs, bank details) exactly as printed.
 - Dates as YYYY-MM-DD. Amounts as plain numbers in rupees, no commas; keep the
   sign (a round-off printed as -0.40 is -0.40). Rates as fractions (18% is 0.18).
-- subtotal = the total before discount, as printed. discount = any discount.
+- subtotal = the total before discount, as printed. discount = any discount,
+  as the positive sum taken off: a discount printed as "Less: Discount - 1,250.00"
+  is 1250.00 (only round_off keeps its printed sign).
 - invoice_total_ex_tax = taxable value plus any freight/other charges, before GST.
 - tax_amount = total GST (CGST + SGST + IGST).
 - invoice_total_inc_tax = the grand total payable.
 - customer_name = the buyer (bill-to) legal name; vendor_name = the seller.
+- work_authorization_reference = only a value labelled Work Authorization (or
+  Work Order, WA, WO). The buyer's own order or requisition reference (such as
+  "Order Ref. (yours)") is not one: if nothing is so labelled, null.
 - line_item amount_ex_tax = the line's taxable value before GST. line_discount
   is a sum of money, line_discount_pct a percentage as a fraction; fill
   whichever the invoice prints.
