@@ -2012,6 +2012,22 @@ class Phase1ValidatorAgent(BaseAgent):
         invoice = extraction.get("invoice", {})
         validations = []
 
+        # Step 1.0: what the extraction gate made of the Inkling read. Shown,
+        # never decisive here: _run_pipeline sets a doubted read aside.
+        gate = invoice.get("_gate")
+        if gate:
+            messages = [f["message"] for f in gate.get("failures") or []]
+            validations.append(
+                {
+                    "step": "1.0",
+                    "rule": "Extraction gate",
+                    "passed": gate.get("passed"),
+                    "informational": True,
+                    "evidence": "; ".join(messages)
+                    or "The read agrees with the document text",
+                }
+            )
+
         # Step 1.1: Extraction Success.
         #
         # "Could this be read?" and "is this a payable document?" were one
@@ -3495,6 +3511,39 @@ def _money(value: Any) -> str:
     return f"{value:,.2f}"
 
 
+# Step 1 outcomes taken from classification, not from the read: whether the
+# document is a tax invoice (1.1) and how many invoices it holds (1.5).
+CLASSIFICATION_STEPS = frozenset({"1.1", "1.5"})
+
+
+def _suspect(extraction: dict) -> bool:
+    """Does the extraction gate doubt the Inkling read?"""
+    gate = (extraction.get("invoice") or {}).get("_gate") or {}
+    return any(not f.get("certain") for f in gate.get("failures") or [])
+
+
+def _set_aside_reject(extraction: dict, phase_result: dict) -> bool:
+    """Should this phase's REJECT go to a person instead of the vendor?
+
+    A rejection letter quotes the values we read. When the gate doubts the
+    Inkling read, or every failed step rests on something the gate cannot
+    check, the letter could blame the vendor for our own misreading. Gemini
+    reads carry no `_gate` and reject as they always have.
+    """
+    if not (extraction.get("invoice") or {}).get("_gate"):
+        return False
+    failed = [
+        v
+        for v in phase_result.get("validations") or []
+        if v.get("passed") is False and not v.get("informational")
+    ]
+    if failed and all(v.get("step") in CLASSIFICATION_STEPS for v in failed):
+        return False
+    return _suspect(extraction) or (
+        bool(failed) and all(extraction_gate.is_uncheckable(v) for v in failed)
+    )
+
+
 def _handle_phase_rejection(
     output_folder: Path,
     source_folder: Path,
@@ -3620,19 +3669,22 @@ def _run_pipeline(
     extraction = extractor.run(source_folder, output_folder, classification)
 
     # Agent 3: Phase 1 Validation
+    set_aside = False
     report(3)
     phase1 = Phase1ValidatorAgent()
     phase1_result = phase1.run(output_folder, extraction)
 
     if phase1_result["decision"] == "REJECT":
-        return _handle_phase_rejection(
-            output_folder,
-            source_folder,
-            extraction,
-            phase1_result,
-            1,
-            start_time,
-        )
+        if not _set_aside_reject(extraction, phase1_result):
+            return _handle_phase_rejection(
+                output_folder,
+                source_folder,
+                extraction,
+                phase1_result,
+                1,
+                start_time,
+            )
+        set_aside = True  # keep its findings; a person decides
 
     # Agent 4: Phase 2 Validation
     report(4)
@@ -3640,14 +3692,16 @@ def _run_pipeline(
     phase2_result = phase2.run(output_folder, extraction, phase1_result)
 
     if phase2_result["decision"] == "REJECT":
-        return _handle_phase_rejection(
-            output_folder,
-            source_folder,
-            extraction,
-            phase2_result,
-            2,
-            start_time,
-        )
+        if not _set_aside_reject(extraction, phase2_result):
+            return _handle_phase_rejection(
+                output_folder,
+                source_folder,
+                extraction,
+                phase2_result,
+                2,
+                start_time,
+            )
+        set_aside = True  # keep its findings; a person decides
 
     # Agent 5: Phase 3 Validation
     report(5)
@@ -3655,19 +3709,26 @@ def _run_pipeline(
     phase3_result = phase3.run(output_folder, extraction, phase2_result)
 
     if phase3_result["decision"] == "REJECT":
-        return _handle_phase_rejection(
-            output_folder,
-            source_folder,
-            extraction,
-            phase3_result,
-            3,
-            start_time,
-        )
+        if not _set_aside_reject(extraction, phase3_result):
+            return _handle_phase_rejection(
+                output_folder,
+                source_folder,
+                extraction,
+                phase3_result,
+                3,
+                start_time,
+            )
+        set_aside = True  # keep its findings; a person decides
 
     # Agent 6: Phase 4 Validation
     report(6)
     phase4 = Phase4ValidatorAgent()
     phase4_result = phase4.run(output_folder, extraction, phase3_result)
+    decision = phase4_result["decision"]
+    if set_aside or (
+        decision == "REJECT" and _set_aside_reject(extraction, phase4_result)
+    ):
+        decision = "SET_ASIDE"
 
     # Agent 7: Transformer
     report(7)
@@ -3679,26 +3740,25 @@ def _run_pipeline(
     # Agent 8: Output Generator
     report(8)
     output_gen = OutputGeneratorAgent()
+    rejected = decision == "REJECT"
     output_gen.run(
         output_folder,
         extraction,
         transformer_result,
-        phase4_result["decision"],
-        phase4_result.get("rejection_template"),
-        phase4_result.get("rejection_reason"),
-        rejection_phase=4 if phase4_result["decision"] == "REJECT" else None,
+        decision,
+        phase4_result.get("rejection_template") if rejected else None,
+        phase4_result.get("rejection_reason") if rejected else None,
+        rejection_phase=4 if rejected else None,
     )
 
     # Agent 9: Audit Logger
     report(9)
     processing_time = time.time() - start_time
     audit = AuditLoggerAgent()
-    audit.run(
-        output_folder, source_folder, phase4_result["decision"], processing_time
-    )
+    audit.run(output_folder, source_folder, decision, processing_time)
 
     return {
-        "decision": phase4_result["decision"],
+        "decision": decision,
         "processing_time": processing_time,
         "output_folder": str(output_folder),
     }
