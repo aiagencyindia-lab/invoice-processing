@@ -55,7 +55,9 @@ def mocked_router(
 
 
 def test_router_errors_are_outages():
-    for status in (401, 402, 429, 500, 503):
+    # 403/404: a token without permission, a gated or misspelt model. Every
+    # call fails the same way; that is misconfiguration, not the invoice.
+    for status in (401, 402, 403, 404, 429, 500, 503):
         with mocked_router(status=status), pytest.raises(LlmUnavailable):
             extract(PDF, "text")
 
@@ -78,6 +80,31 @@ def test_deadline_exceeded_is_outage(monkeypatch):
     monkeypatch.setattr(inkling, "_client", slow)
     with pytest.raises(LlmUnavailable):
         extract(PDF, "text")
+
+
+def test_slow_5xx_stops_at_the_call_budget(monkeypatch):
+    """A router that answers 503 slowly must not hold the worker past the
+    queue lease: the attempts stop once the budget would be spent, and no
+    request may wait longer than what is left of it."""
+    now = [0.0]
+    timeouts = []
+
+    def slow_post(body, token, timeout):
+        timeouts.append(timeout)
+        now[0] += min(inkling.DEADLINE_S - 10, timeout)  # slow, or cut off
+        return httpx.Response(503)
+
+    monkeypatch.setattr(inkling, "_clock", lambda: now[0])
+    monkeypatch.setattr(
+        inkling, "_sleep", lambda s: now.__setitem__(0, now[0] + s)
+    )
+    monkeypatch.setattr(inkling, "_post", slow_post)
+    with pytest.raises(LlmUnavailable):
+        extract(PDF, "text")
+    assert now[0] <= inkling.BUDGET_S
+    assert len(timeouts) < 4
+    assert all(t <= inkling.DEADLINE_S for t in timeouts)
+    assert inkling.BUDGET_S * 2 <= 600 / 2  # extract + retry: half the lease
 
 
 def test_429_is_retried_before_giving_up():

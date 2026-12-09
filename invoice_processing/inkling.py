@@ -5,7 +5,7 @@ and the invoice's text, and returns one JSON object shaped like
 `InvoiceExtraction`. Copying from the text, not computing, is what lets
 `extraction_gate` tell a misread from a correct one afterwards.
 
-Router trouble (401/402/429/5xx, timeouts, no connection) is `LlmUnavailable`:
+Router trouble (401/402/403/404/429/5xx, timeouts, no connection) is `LlmUnavailable`:
 the service, not the document. A reply we cannot use (not one JSON object, wrong
 shape, 413 too-large, any other 4xx) is `InklingReplyError`.
 """
@@ -32,11 +32,20 @@ URL = "https://router.huggingface.co/v1/chat/completions"
 # Chosen in docs/superpowers/specs/2026-12-08-inkling-results.md.
 MODEL = os.environ.get("INKLING_MODEL", "thinkingmachines/Inkling-2-Mini")
 SCALE = 3.0
-DEADLINE_S = 240
+# The worker's queue lease is 600 s (worker/queue.py) and is never extended.
+# One request may take DEADLINE_S; one extract() call, attempts and backoff
+# included, at most BUDGET_S. The extractor's read + gate retry is then at most
+# 2 x 150 = 300 s, leaving the other half of the lease for classification
+# (Vision, Flash), the work-authorization read and validation.
+DEADLINE_S = 120
+BUDGET_S = 150
 
-_OUTAGE = (401, 402, 429, 500, 502, 503, 504)
+# 403/404: no permission, a gated or misspelt INKLING_MODEL. Every call would
+# fail alike: misconfiguration to surface, not an invoice to set aside.
+_OUTAGE = (401, 402, 403, 404, 429, 500, 502, 503, 504)
 _RETRY = (429, 500, 502, 503, 504)
 _sleep = time.sleep  # tests patch this
+_clock = time.monotonic  # and this
 
 
 class InklingReplyError(ValueError):
@@ -122,7 +131,7 @@ def _client() -> httpx.Client:
     return httpx.Client(timeout=120)
 
 
-def _post(body: dict, token: str) -> httpx.Response:
+def _post(body: dict, token: str, timeout: float) -> httpx.Response:
     """httpx's timeout is per read, and a router that trickles bytes never
     trips it. Bound the whole call; an abandoned request is left to finish."""
 
@@ -134,7 +143,7 @@ def _post(body: dict, token: str) -> httpx.Response:
 
     one = ThreadPoolExecutor(1)
     try:
-        return one.submit(send).result(timeout=DEADLINE_S)
+        return one.submit(send).result(timeout=timeout)
     except (FuturesTimeout, httpx.TransportError):  # TimeoutException included
         # from None: the exception text may carry request details
         raise LlmUnavailable(
@@ -196,12 +205,18 @@ def extract(pdf: Path, text: str, note: str = "") -> tuple[dict, dict]:
         "messages": [{"role": "user", "content": content}],
         "stream": False,
     }
+    start = _clock()
     for attempt in range(4):
-        r = _post(body, token)
-        if r.status_code not in _RETRY:
+        left = BUDGET_S - (_clock() - start)
+        r = _post(body, token, min(DEADLINE_S, left))
+        wait = 5 * 2**attempt
+        if (
+            r.status_code not in _RETRY
+            or attempt == 3
+            or _clock() - start + wait >= BUDGET_S
+        ):
             break
-        if attempt < 3:
-            _sleep(5 * 2**attempt)
+        _sleep(wait)
     if r.status_code in _OUTAGE:
         raise LlmUnavailable(f"Inkling router returned HTTP {r.status_code}")
     if (
