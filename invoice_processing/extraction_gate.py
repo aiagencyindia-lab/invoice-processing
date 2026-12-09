@@ -132,6 +132,16 @@ def printed(value, flat_text: str, amount: bool) -> bool:
     )
 
 
+def _whole_gstin(value, ft: str) -> bool:
+    """Is `value` a 15-character GSTIN-shaped token that the text prints whole,
+    not as part of a longer run of letters and digits?"""
+    v = str(value).strip().upper()
+    return bool(
+        re.fullmatch(r"[0-9A-Z]{15}", v)
+        and re.search(rf"(?<![A-Z0-9]){re.escape(v)}(?![A-Z0-9])", ft)
+    )
+
+
 def is_uncheckable(entry: dict) -> bool:
     """Does this validation entry's reject rest on something the gate cannot
     check? Then a gate pass does not make the reject trustworthy."""
@@ -478,6 +488,18 @@ def check(got: dict, text: str, read_by: str) -> list[GateFailure]:
             and printed(v, ft, False)
             and not tax_ids.validate_gstin(str(v))[0]
         ):
+            if read_by == "pdfplumber" and not _whole_gstin(v, ft):
+                # A piece of what the text layer prints (a dropped last
+                # character, the embedded PAN, no state code) is our misread,
+                # not the invoice's GSTIN: re-copy it, never reject on it.
+                out.append(
+                    GateFailure(
+                        "gstin_partial",
+                        f"{k}: copy the whole GSTIN exactly as printed",
+                        False,
+                    )
+                )
+                continue
             out.append(
                 GateFailure(
                     "gstin_checksum",

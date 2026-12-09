@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from invoice_processing.extraction_gate import (
+    STOP_CODES,
     UNCHECKABLE_STEPS,
     GateFailure,
     _dates_in,
@@ -130,6 +131,30 @@ def test_text_layer_bad_gstin_is_certain():
     got = valid_invoice(vendor_tax_id=BAD_GSTIN)
     fs = check(got, TEXT.replace(GOOD_GSTIN, BAD_GSTIN), "pdfplumber")
     assert any(f.code == "gstin_checksum" and f.certain for f in fs)
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        GOOD_GSTIN[:-1],  # truncated: 27AAPFU0939F1Z
+        GOOD_GSTIN[2:12],  # the embedded PAN
+        GOOD_GSTIN[2:],  # the state code dropped
+    ],
+)
+def test_text_layer_gstin_fragment_is_suspect_and_retried(fragment):
+    """A piece of a valid printed GSTIN is a misread, not a bad invoice: no
+    certain failure, and not a stop, so the neutral retry gets a chance."""
+    fs = check(valid_invoice(vendor_tax_id=fragment), TEXT, "pdfplumber")
+    assert fs and all(not f.certain for f in fs)
+    assert not any(f.code in STOP_CODES for f in fs)
+    note = retry_note(fs)
+    assert "vendor_tax_id" in note and "GSTIN check" not in note
+
+
+def test_bad_gstin_inside_a_longer_token_is_not_certain():
+    text = TEXT.replace(GOOD_GSTIN, BAD_GSTIN + "X")
+    fs = check(valid_invoice(vendor_tax_id=BAD_GSTIN), text, "pdfplumber")
+    assert fs and all(not f.certain for f in fs)
 
 
 def test_ocr_bad_gstin_is_suspect():
