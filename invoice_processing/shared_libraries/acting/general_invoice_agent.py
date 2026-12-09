@@ -67,7 +67,9 @@ try:
         decisions,
         duplicates,
         extraction_cleanup,
+        extraction_gate,
         gemini,
+        inkling,
         po_book,
         po_matching,
         tax_ids,
@@ -103,7 +105,9 @@ except ImportError:  # executed as a script: no parent package context
         decisions,
         duplicates,
         extraction_cleanup,
+        extraction_gate,
         gemini,
+        inkling,
         po_book,
         po_matching,
         tax_ids,
@@ -425,6 +429,8 @@ class _GCPConfig:
     GEMINI_FLASH_MODEL: str = "gemini-2.5-flash"
     GEMINI_PRO_MODEL: str = "gemini-2.5-pro"
     API_CALL_DELAY_SECONDS: float = 1.0
+    # "inkling" reads invoices with Inkling and gates the read; else Gemini Pro.
+    EXTRACTION_MODEL: str = os.getenv("EXTRACTION_MODEL", "gemini").lower()
     initialized: bool = False
 
 
@@ -462,6 +468,9 @@ def _ensure_gcp_initialized():
     _gcp_config.API_CALL_DELAY_SECONDS = float(
         os.getenv("API_CALL_DELAY_SECONDS", "1.0")
     )
+    _gcp_config.EXTRACTION_MODEL = os.getenv(
+        "EXTRACTION_MODEL", "gemini"
+    ).lower()
     if not _gcp_config.PROJECT_ID:
         print("Warning: PROJECT_ID not found in environment")
         print("Set it in .env file or export PROJECT_ID=your-gcp-project-id")
@@ -1628,8 +1637,17 @@ class ExtractorAgent(BaseAgent):
 
         if invoice_sources:
             source = invoice_sources[0]
+            # How step 1 read the text: the gate's scan-only rules need it.
+            source = {
+                "extraction_method": files_info.get(source.get("path"), {}).get(
+                    "extraction_method"
+                ),
+                **source,
+            }
             try:
-                invoice_data = self._extract_invoice(Path(source["full_path"]))
+                invoice_data = self._extract_invoice(
+                    Path(source["full_path"]), source
+                )
                 # Mechanical repairs before anything reads the extraction:
                 # look-alike Greek letters in identifiers, and charges the
                 # model repeated as line items (see extraction_cleanup.py);
@@ -1648,6 +1666,8 @@ class ExtractorAgent(BaseAgent):
                     invoice_data, Path(source["full_path"])
                 )
                 routing = confidence.routing_decision(invoice_data["_evidence"])
+                if not invoice_data.get("_gate", {}).get("passed", True):
+                    routing = "REVIEW"  # a read the gate doubts is never AUTO
                 invoice_data["_routing"] = routing
 
                 needs_review = invoice_data["_evidence"]["_summary"][
@@ -1712,8 +1732,12 @@ class ExtractorAgent(BaseAgent):
         self.save_artifact(output_folder, "02_extraction.json", output)
         return output
 
-    def _extract_invoice(self, pdf_path: Path) -> dict:
+    def _extract_invoice(
+        self, pdf_path: Path, source: dict | None = None
+    ) -> dict:
         """Extract structured invoice data from PDF"""
+        if _gcp_config.EXTRACTION_MODEL == "inkling" and source is not None:
+            return self._extract_with_inkling(pdf_path, source)
         prompt = """Extract structured data from this invoice PDF.
 
 ONE INVOICE ONLY. This file may contain more than one invoice -- several
@@ -1834,6 +1858,55 @@ to find."""
             pdf_path, prompt, _gcp_config.GEMINI_PRO_MODEL, InvoiceExtraction
         )
         return result.model_dump()
+
+    def _extract_with_inkling(self, pdf_path: Path, source: dict) -> dict:
+        """Inkling reads the invoice, the gate checks the read against the
+        text, and one neutral retry follows a failure that is not a stop (as
+        benchmark/experiments/hf_model.py). `_gate` records the verdict."""
+        text = source.get("content") or ""
+        read_by = source.get("extraction_method") or "unknown"
+        cost = 0.0
+
+        def read(note: str = ""):
+            nonlocal cost
+            try:
+                got, usage = inkling.extract(pdf_path, text, note)
+            except inkling.InklingReplyError as e:
+                return None, [
+                    extraction_gate.GateFailure(
+                        "unreadable_reply", str(e)[:200], False
+                    )
+                ]
+            metrics = _get_metrics()
+            metrics["llm_calls"] += 1
+            metrics["total_tokens"]["prompt"] += usage.get("tokens") or 0
+            metrics["total_cost_usd"] += usage.get("cost_usd") or 0.0
+            cost += usage.get("cost_usd") or 0.0
+            return got, extraction_gate.check(got, text, read_by)
+
+        got, fails = read()
+        retried = bool(fails) and not any(
+            f.code in extraction_gate.STOP_CODES for f in fails
+        )
+        if retried:
+            again, again_fails = read(extraction_gate.retry_note(fails))
+            if again is not None:
+                got, fails = again, again_fails
+            else:  # keep the usable first read, and say the retry was not
+                fails = fails + again_fails
+        invoice = got if got is not None else self._empty_invoice()
+        invoice["_gate"] = {
+            "model": inkling.MODEL,
+            "passed": not fails,
+            "failures": [
+                {"code": f.code, "message": f.message, "certain": f.certain}
+                for f in fails
+            ],
+            "retried": retried,
+            "read_by": read_by,
+            "cost_usd": round(cost, 6),
+        }
+        return invoice
 
     def _extract_waf(self, pdf_path: Path) -> dict:
         """Extract work authorization data from PDF"""
