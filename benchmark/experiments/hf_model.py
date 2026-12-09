@@ -52,6 +52,10 @@ def invoice_text(pdf: Path) -> tuple[str, int]:
 
 def _bad(kind: str, got, want) -> bool:
     """Wrong, or unreadable (match is None) where something is printed."""
+    if kind == "amount" and got in (None, ""):
+        # the pipeline reads a null amount as 0 (`cgst or 0`): a null is right
+        # where 0 is expected, and stays wrong where something is printed
+        return (normalize.amount(str(want)) or 0) != 0
     m = _match(kind, got, want)
     return m is False or (m is None and want not in (None, ""))
 
@@ -187,6 +191,11 @@ def main(argv=None) -> int:
         "--ids", help="comma-separated invoice ids instead of a sample"
     )
     ap.add_argument("--out", default="benchmark/runs/hf-model")
+    ap.add_argument(
+        "--rescore",
+        action="store_true",
+        help="re-score stored results.jsonl, no model calls",
+    )
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument(
         "--scale", type=float, default=inkling.SCALE, help="render scale"
@@ -209,7 +218,13 @@ def main(argv=None) -> int:
             r = json.loads(line)
             if "error" not in r:
                 done[r["invoice_id"]] = r
-    todo = [i for i in ids if i not in done]
+    if args.rescore:  # same stored reads, current scoring rules
+        for r in done.values():
+            r["wrong"] = (
+                score(r["got"], gt[r["invoice_id"]]) if r["got"] else []
+            )
+            r["unsafe"] = r["gate_pass"] and bool(r["wrong"])
+    todo = [] if args.rescore else [i for i in ids if i not in done]
     ex = ThreadPoolExecutor(args.workers)
     futs = {ex.submit(run_one, gt[i]): i for i in todo}
     with log.open("a") as f:
