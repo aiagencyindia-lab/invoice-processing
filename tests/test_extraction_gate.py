@@ -648,6 +648,26 @@ def test_short_name_printed_again_elsewhere_fails(old, new, over):
     assert codes(valid_invoice(), text) == []
 
 
+# Ruling 16: "&" is punctuation, but a name cut before "& Co." or "& Sons"
+# (or "and Sons") is not whole. A name with "&" inside it still is.
+@pytest.mark.parametrize(
+    "printed_as,cut",
+    [
+        ("Beta Traders & Co.", "Beta Traders"),
+        ("Sharma & Sons", "Sharma"),
+        ("Sharma and Sons", "Sharma"),
+        ("M & M Engineering", None),
+    ],
+)
+def test_name_cut_before_a_connector_fails(printed_as, cut):
+    text = REAL_TEXT.replace("Beta Traders LLP", printed_as)
+    assert text != REAL_TEXT
+    assert codes(valid_invoice(customer_name=printed_as), text) == []
+    if cut:
+        got = valid_invoice(customer_name=cut)
+        assert "name_not_printed" in codes(got, text)
+
+
 def test_real_layout_swapped_parties_fail():
     got = valid_invoice(
         vendor_name="Beta Traders LLP", customer_name="Acme Industries Pvt Ltd"

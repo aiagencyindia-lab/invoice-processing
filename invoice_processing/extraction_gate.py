@@ -182,11 +182,13 @@ def _edge(gap: str, neighbour: str) -> bool:
     )
 
 
-# After a name: the next word says the name was cut ("Acme Industries" of
-# "Acme Industries Pvt Ltd"), on the same line or the next.
+# After a name: what follows says the name was cut. A legal-form word, on the
+# same line or the next ("Acme Industries" of "Acme Industries Pvt Ltd"), or
+# a connector and a word on the same line ("Sharma" of "Sharma & Sons").
 _LEGAL_FORM_NEXT = re.compile(
     r"[ \t]*\n?[ \t]*(?:PVT|PRIVATE|LTD|LIMITED|LLP|INC|CO|CORPORATION)\.?"
-    r"(?![A-Za-z0-9-])",
+    r"(?![A-Za-z0-9-])"
+    r"|[ \t]*(?:&|AND)[ \t]+[A-Za-z]",
     re.I,
 )
 # The document title, sharing a text line with a name: after the name and
