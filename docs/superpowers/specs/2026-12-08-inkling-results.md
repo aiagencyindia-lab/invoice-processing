@@ -11,8 +11,8 @@ scored fields / scored slots (header and total fields plus line count, and 5
 fields per extracted line), over all invoices, gate-passed or not. Cost is the
 mean Hugging Face cost per invoice from each report (retries included).
 
-Every number below is after the final gate and scorer (commits 2c06214,
-64917c5): each run was re-gated and re-scored offline with `--rescore`, which
+Every number below was measured with the gate at 64917c5 and the final scorer (commit 2c06214;
+64917c5 was later reverted, see item 3): each run was re-gated and re-scored offline with `--rescore`, which
 now re-runs `extraction_gate.check` on the stored final reading (the
 gate-worded retry is not replayed offline).
 
@@ -30,21 +30,15 @@ gate-worded retry is not replayed offline).
    (`NO_HSN_COLUMN` in `hf_model.py`). An HSN invented on such an invoice is
    still scored wrong, because `_match` treats a value against an empty
    expected value as wrong.
-3. **`currency_printed` on scans (false positive fixed).** Vision reads a
-   printed ₹ as `*` (for example `*51,678.00`). A perfect extraction (`INR`,
-   from ground truth) failed `currency_printed` on 7 of the 13 clean scans. On
-   text-layer invoices it passed 32 of 32
-   (`scratchpad/perfect.py`, `scratchpad/t6/perfect_scan.py`). Now, on OCR
-   text only (`read_by == "vision"`), `INR` also counts as printed when a
-   `*` sits directly before a digit **and** no other currency code or sign
-   (`USD EUR GBP JPY $ € £ ¥`) appears anywhere in the text.
-   *Why no wrong value gets through:* the check can now pass only one value,
-   `INR`. That needs a scan with `*`+digit and no foreign code or sign
-   anywhere on it. A non-rupee invoice prints its code or sign (Vision reads
-   Latin codes and `$ € £ ¥`), and that still fails `INR`. The text-layer
-   path is unchanged: a `*` there is never a rupee. Any non-INR value goes
-   through the unchanged branch. Gain today: none, because every clean scan
-   also fails `line_row_mismatch` (see Limits).
+3. **`currency_printed` on scans: tried, then reverted (86e8f5e).** Vision
+   reads a printed ₹ as `*`, so a perfect extraction (`INR`) failed
+   `currency_printed` on 7 of the 13 clean scans. A rule that read `*`+digit as
+   ₹ on OCR text was added in 64917c5 and then reverted. Review found that any
+   `*` before a digit (a footnote `*1`, a masked account `****1234`) let a wrong
+   `INR` through on a scan printing AUD, AED, SGD or CHF, and AUD is the
+   purchase-order default currency. The rule gained no passes, because every
+   scan fails `line_row_mismatch`. The gate's currency check is back to how it
+   was before Task 6.
 
 ## Lever 1: model (prompt unchanged)
 
@@ -104,13 +98,16 @@ numbers to add up.
   the gate sends to review anyway.
 - `SCALE = 3.0`: unchanged, and the only scale run.
 - Prompt: `invoice_processing.inkling.PROMPT` as committed with P1, P2 and P3.
-- Gate: `extraction_gate` at 64917c5 (`hsn_missing` added, scan rupee sign
-  read).
+- Gate: `extraction_gate` at 86e8f5e (`hsn_missing` added; the scan
+  rupee-sign rule reverted).
 
 ## Evidence: unsafe = 0
 
 Final configuration (`benchmark/runs/inkling-p3`, `inkling-p3-clean`), re-gated
-and re-scored with the final gate and scorer:
+and re-scored with the gate at 64917c5 and the final scorer. The revert can only
+fail more scans on `currency_printed`, and no scan passes the gate anyway
+(`line_row_mismatch`). An offline `--rescore` at 86e8f5e confirms the
+figures are unchanged:
 
 | set | ran | gate passed | unsafe | gate passed, all fields right |
 |---|---|---|---|---|
