@@ -406,6 +406,9 @@ Wave 0 plan: `docs/superpowers/plans/2026-10-14-v2-wave0-foundation.md`.
   - [ ] Decide whether 9 fewer touchless and 56 more invoices for a clerk is worth it. Scans cannot pass the gate (`line_row_mismatch`).
   - [ ] Set `HF_TOKEN` (and `EXTRACTION_MODEL=inkling`) on Railway `invoice-processing` (not checked whether either is there now).
   - [ ] Hugging Face (router) and Thinking Machines become sub-processors of invoice data: list them in the privacy notice / DPA and tell tenants before switching on.
+  - [x] A certain GSTIN-checksum failure needs a GSTIN-shaped value printed whole (a 15-digit Ack No read as the tax id is a doubt, not a rejection) (2026-12-09).
+  - [x] A crash on the Inkling path shows tenants a fixed message, not the raw exception; the details go to the server log (2026-12-09).
+  - [ ] Measure Inkling latency per read: the 120 s request / 150 s call limits are guesses, and the whole job (Vision, Flash, WAF read, Inkling) is not bounded under the 600 s queue lease.
   - [ ] Teach `benchmark/harness/score.py` the SET_ASIDE decision: it counts it as "no decision" and marks the run INVALID.
 
 ## Done

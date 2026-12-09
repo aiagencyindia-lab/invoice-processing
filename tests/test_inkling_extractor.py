@@ -247,6 +247,8 @@ def test_a_crash_after_the_reply_is_suspect_not_a_bad_document(
     fails = out["invoice"]["_gate"]["failures"]
     assert [f["code"] for f in fails] == ["pipeline_error"]
     assert fails[0]["certain"] is False
+    # Tenants see this finding: no raw exception text.
+    assert "our bug" not in fails[0]["message"]
 
 
 def test_gemini_crash_carries_no_gate(monkeypatch, tmp_path):
