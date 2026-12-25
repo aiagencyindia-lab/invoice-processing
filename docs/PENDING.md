@@ -392,6 +392,10 @@ Wave 0 plan: `docs/superpowers/plans/2026-10-14-v2-wave0-foundation.md`.
   rows.
 - Benchmark: known wrong MV-035, TECH-INV-030/031; dataset defects
   MFG-INV-020, MFG-INV-039, SVC-INV-019.
+- Step 1.4 accepts a work-authorization form that has no reference number.
+  On SVC-INV-026 the classifier sometimes counts the printed header "Work
+  Authorization — Project ..." as an attached form (`waf_count` 1), and the
+  invoice then posts untouched instead of being rejected (seen 2026-12-10).
 - `rasayan` still lists `localhost` as an authorized sign-in domain and is
   shared with the Rasayan web app.
 
@@ -401,16 +405,7 @@ Wave 0 plan: `docs/superpowers/plans/2026-10-14-v2-wave0-foundation.md`.
 - Custom domain and auth domain.
 - GitHub: branch protection on `main`; Dependabot security updates.
 - Cheap extraction path (OCR + Decision 1 instead of Pro): **dropped on the user's word, 2026-11-23.** Measured on 100 benchmark invoices: only 6 confirmed without Pro (0 wrong), $0.0014 extra per invoice, so about break-even; Decision 1 confused PO / work-authorization / invoice numbers on 55 of 99 and its confidence is not calibrated. The experiment script stays on the local, unpushed branch `cheap-path-experiment`. Do not re-propose without a new reason.
-- Inkling-2-Mini cheap extraction with a code-checks gate (`benchmark/experiments/hf_model.py`, 2026-12-08): not built into the app yet. Values must be printed in the text; tax parts, total and lines must add up; stops for not a tax invoice, more than one invoice, no lines, and a GSTIN that fails its checksum. Anything failing goes to Pro. Measured: 44/100 skip Pro with 0 wrong; 41/45 clean invoices skip Pro, all correct; 50/50 non-invoices stopped; $0.003 per invoice. Gate decisions stay in code: **Decision 1 as an OCR cross-check was rejected on the user's word, 2026-12-08** (`benchmark/experiments/ocr_check.py`, 75 scans). It caught 33/35 bad OCR reads but flagged 25/40 good ones; its scores don't separate good from bad. Both reads it missed were stopped by the code checks.
-- **Inkling extraction built behind `EXTRACTION_MODEL=inkling` (branch `inkling-extraction`, 2026-12-09); default stays `gemini`, production unchanged.** Unlike the experiment, a read the gate fails does not go to Pro: it goes to review, and a phase 1-4 REJECT on a doubted read becomes SET_ASIDE (no letter). End to end on 130 benchmark invoices (`docs/superpowers/specs/2026-12-08-inkling-results.md`): 31 touchless vs Gemini's 40, 0 with a wrong field (Gemini 1); 60 set aside, 56 of them invoices Gemini rejected correctly; $0.00505 per invoice vs $0.00471, so no saving. Before switching it on:
-  - [ ] Decide whether 9 fewer touchless and 56 more invoices for a clerk is worth it. Scans cannot pass the gate (`line_row_mismatch`).
-  - [ ] Set `HF_TOKEN` (and `EXTRACTION_MODEL=inkling`) on Railway `invoice-processing` (not checked whether either is there now).
-  - [ ] Hugging Face (router) and Thinking Machines become sub-processors of invoice data: list them in the privacy notice / DPA and tell tenants before switching on.
-  - [x] A certain GSTIN-checksum failure needs a GSTIN-shaped value printed whole (a 15-digit Ack No read as the tax id is a doubt, not a rejection) (2026-12-09).
-  - [x] A crash on the Inkling path shows tenants a fixed message, not the raw exception; the details go to the server log (2026-12-09).
-  - [x] Measured Inkling latency (2026-12-09, 60 invoices, 4 at a time, 82 requests, all HTTP 200): per request median 19 s, p90 42 s, max 65 s (1 page median 17 s, 3-4 pages ~30 s); per invoice with the gate retry median 24 s, p90 69 s, max 92 s; 22/60 retried. Nothing near the 120 s request / 150 s call limits. Older benchmark runs (2,016 reads, router 5xx and backoff included) had 8 single reads over 120 s, about 0.6%: under the limits those now count as an outage and the job is redelivered.
-  - [ ] The whole job (Vision, Flash, WAF read, Inkling) is still not bounded under the 600 s queue lease; Inkling's part is at most 300 s, typically ~25 s.
-  - [ ] Teach `benchmark/harness/score.py` the SET_ASIDE decision: it counts it as "no decision" and marks the run INVALID.
+- Inkling-2-Mini extraction instead of Gemini Pro: **dropped and removed on the user's word, 2026-12-25** (PRs #158, #162, #164, #165 reverted). On all 300 benchmark invoices against Gemini: 31 posted untouched vs 40, 132 set aside for a clerk, $0.00461 per invoice vs $0.00393; 0 posted with a misread field vs 1, and 31 s vs 58 s median. No scan passed its checks. Do not re-propose without a new reason.
 
 ## Done
 
